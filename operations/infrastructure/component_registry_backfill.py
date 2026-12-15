@@ -1890,6 +1890,7 @@ def exit_successor_selection(
     need(digest(raw) == key, "EXIT_SUCCESSOR_REQUEST")
     selection, prepared = stage._selected_successor_preparation(
         raw, reviewed_main=main, git_bytes=git_bytes,
+        allow_legacy_exit_preinitial=observation_only,
     )
     plan = stage._successor_request(
         prepared, allow_legacy_exit_preinitial=observation_only,

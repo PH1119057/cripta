@@ -3021,12 +3021,15 @@ def _successor_activation_request(raw: bytes) -> dict[str, Any]:
 
 def _selected_successor_preparation(
     raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    allow_legacy_exit_preinitial: bool = False,
 ) -> tuple[dict[str, Any], bytes]:
     selection = _successor_activation_request(raw)
     commit = selection["prepare_commit"]
     git_bytes("merge-base", "--is-ancestor", commit, reviewed_main)
     prepared = _reviewed_request_bytes(commit, selection["prepare_request_sha256"], git_bytes)
-    plan = _successor_request(prepared)
+    plan = _successor_request(
+        prepared, allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
+    )
     _need(dep.digest(prepared) == selection["prepare_request_sha256"]
           and plan["component"] == selection["component"], "SUCCESSOR_PREPARATION_DRIFT")
     return selection, prepared
