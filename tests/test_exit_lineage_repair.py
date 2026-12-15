@@ -35,8 +35,8 @@ def test_exit_lineage_repair_rewrites_only_exact_request():
 
 
 def test_host_reuse_propagates_lineage_repair_to_dynamic_stage():
-    import component_release_host as host
     import component_dependency_prepare as stage
+    import component_release_host as host
 
     repair = {
         "raw_sha256": "a" * 64,
