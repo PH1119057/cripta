@@ -69,6 +69,23 @@ def test_job_source_guard_uses_separate_reviewed_independent_scope(guard):
     guard["component_maintenance_advance"].assert_not_called()
     assert guard["_audit"].call_args.args == ("COMPONENT_JOB_INDEPENDENT_ADVANCE",)
 
+
+def test_component_recovery_scope_includes_legacy_deploy_intent():
+    path = (Path(__file__).resolve().parents[1] /
+            "operations/infrastructure/cripta-release-controller")
+    tree = ast.parse(path.read_text())
+    assignment = next(
+        node for node in tree.body
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name)
+                and target.id == "COMPONENT_RECOVERY_PURPOSES"
+                for target in node.targets)
+    )
+    values = assignment.value.args[0].elts
+    assert {value.value for value in values} == {
+        "PREPARE_COMPONENTS", "DEPLOY_COMPONENTS",
+    }
+
 @pytest.fixture
 def recovery_delta():
     import hashlib
