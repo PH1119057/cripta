@@ -1901,26 +1901,33 @@ def exit_successor_selection(
         # its journal source is the immutable historical successor commit. The
         # two identities must not be collapsed: the baseline is the predecessor
         # pin, while the journal source is the selected historical artifact.
-        need(plan["component"] == "EXIT"
-             and plan["baseline_commit"] == expected[0]
-             and plan["dependency_digest"] == expected[1]
-             and plan["source_commit"] != expected[0]
-             and first.get("prepare_request_sha256") == digest(prepared)
-             and last.get("source_commit") == plan["source_commit"]
-             and last.get("dependency_digest") == plan["dependency_digest"]
-             and last.get("neighbors_unchanged") is True
-             and last.get("trading_effect") == "NONE",
-             "EXIT_SUCCESSOR_IDENTITY")
+        checks = (
+            ("COMPONENT", plan.get("component") == "EXIT"),
+            ("BASELINE", plan.get("baseline_commit") == expected[0]),
+            ("DEPENDENCY", plan.get("dependency_digest") == expected[1]),
+            ("HISTORICAL_SOURCE", plan.get("source_commit") != expected[0]),
+            ("PREPARATION", first.get("prepare_request_sha256") == digest(prepared)),
+            ("JOURNAL_SOURCE", last.get("source_commit") == plan.get("source_commit")),
+            ("JOURNAL_DEPENDENCY", last.get("dependency_digest") == plan.get("dependency_digest")),
+            ("NEIGHBORS", last.get("neighbors_unchanged") is True),
+            ("TRADING_EFFECT", last.get("trading_effect") == "NONE"),
+        )
+        for field, valid in checks:
+            need(valid, "EXIT_SUCCESSOR_IDENTITY_" + field)
         git_bytes("merge-base", "--is-ancestor", plan["source_commit"], main)
     else:
-        need(plan["component"] == "EXIT"
-             and (plan["source_commit"], plan["dependency_digest"]) == expected
-             and first.get("prepare_request_sha256") == digest(prepared)
-             and last.get("source_commit") == expected[0]
-             and last.get("dependency_digest") == expected[1]
-             and last.get("neighbors_unchanged") is True
-             and last.get("trading_effect") == "NONE",
-             "EXIT_SUCCESSOR_IDENTITY")
+        checks = (
+            ("COMPONENT", plan.get("component") == "EXIT"),
+            ("SOURCE", plan.get("source_commit") == expected[0]),
+            ("DEPENDENCY", plan.get("dependency_digest") == expected[1]),
+            ("PREPARATION", first.get("prepare_request_sha256") == digest(prepared)),
+            ("JOURNAL_SOURCE", last.get("source_commit") == expected[0]),
+            ("JOURNAL_DEPENDENCY", last.get("dependency_digest") == expected[1]),
+            ("NEIGHBORS", last.get("neighbors_unchanged") is True),
+            ("TRADING_EFFECT", last.get("trading_effect") == "NONE"),
+        )
+        for field, valid in checks:
+            need(valid, "EXIT_SUCCESSOR_IDENTITY_" + field)
         git_bytes("merge-base", "--is-ancestor", expected[0], main)
     evidence = last.get("evidence")
     need(isinstance(evidence, dict)
