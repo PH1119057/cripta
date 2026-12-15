@@ -1082,9 +1082,11 @@ _JOB_COHERENCE_RECOVERY_FILES = {
 _JOB_READONLY_RECOVERY_CHANGED = {
     "operations/infrastructure/cripta-release-controller": "100755",
     "operations/infrastructure/component_release_job.py": "100644",
+    "operations/infrastructure/component_registry_backfill.py": "100644",
     "operations/infrastructure/component_registry_market_collector.py": "100644",
     "tests/test_release_controller_component_source_advance.py": "100644",
     "tests/test_component_release_job.py": "100644",
+    "tests/test_component_registry_backfill.py": "100644",
     "tests/test_component_registry_market_collector.py": "100644",
 }
 
