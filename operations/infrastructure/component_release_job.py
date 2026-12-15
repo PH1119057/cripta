@@ -1085,7 +1085,7 @@ class ReleaseJobLedger:
                        (state, plan.intent.request_sha256))
             return state
 
-    def unresolved_claim(self, plan: JobPlan, *, reviewed_main: str) -> StepRecord:
+    def unresolved_claim(self, plan: JobPlan, *, reviewed_main: str | None = None) -> StepRecord:
         """Return only the exact retained in-flight intent, never a new claim."""
         with self.operations._transaction() as db:
             self._schema(db)
@@ -1097,6 +1097,8 @@ class ReleaseJobLedger:
                             for r in records[:-1]), "RELEASE_JOB_RECONCILE_INTENT")
             claim = records[-1]
             recovery = self._execution_recovery(db, plan)
+            if reviewed_main is None:
+                reviewed_main = claim.reviewed_main if recovery is None else recovery[2]
             if recovery is None:
                 require(claim.reviewed_main == reviewed_main, "RELEASE_JOB_RECONCILE_INTENT")
             else:
@@ -1110,6 +1112,10 @@ class ReleaseJobLedger:
                 ), "RELEASE_JOB_RECONCILE_INTENT")
             self._validate_request(plan, claim.ordinal, claim.raw, records[:-1])
             return claim
+
+    def unresolved_claim_exact(self, plan: JobPlan) -> StepRecord:
+        """Reconcile using the reviewed_main retained by the durable claim."""
+        return self.unresolved_claim(plan)
 
     def historical_request(self, reviewed_main: str, request_sha256: str) -> bytes | None:
         """Read exact operational intent, not fake a Git blob or accept its result.
