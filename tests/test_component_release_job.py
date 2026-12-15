@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -421,6 +422,18 @@ def test_verified_catalogue_and_admission_bind_historical_review(operations):
     with pytest.raises(job.JobDenied, match="CATALOGUE_PREPARATION"):
         job.admit_verified_job(req, **args)
     assert ledger.snapshot(admitted) == ("ADMITTED", ())
+
+
+def test_published_preparation_rejects_catalogue_digest_drift():
+    item, prepared = package("EXIT")
+
+    def git(*args):
+        assert args == ("show", item.publication + ":" + job._PREPARATION_PATH)
+        return prepared
+
+    drifted = replace(item, prepare_request_sha256="0" * 64, preparation_template=None)
+    with pytest.raises(job.JobDenied, match="CATALOGUE_PREPARATION"):
+        job.read_published_preparation(drifted, git_bytes=git)
 
 
 def test_controller_executes_one_finite_sequence_and_stops_on_unproven_worker(operations):
