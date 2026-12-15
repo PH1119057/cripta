@@ -2321,12 +2321,61 @@ def _require_missing_preparation_recovery_scope(raw: bytes) -> dict[str, str]:
     )
     _need(verified_sha256 != request["prior_manifest_sha256"],
           "JOB_PREPARATION_PRIOR_MANIFEST_NOT_REPAIRED")
-    return {
+    repair = {
         "raw_sha256": _hash(raw),
         "baseline_commit": request["baseline_commit"],
         "requested_prior_manifest_sha256": request["prior_manifest_sha256"],
         "verified_prior_manifest_sha256": verified_sha256,
     }
+    successor = _current_exit_successor_identity(
+        request["baseline_commit"], request["dependency_digest"],
+    )
+    if successor is not None:
+        repair.update(successor)
+    return repair
+
+
+def _current_exit_successor_identity(
+    baseline_commit: str, dependency_digest: str,
+) -> dict[str, str] | None:
+    """Find the one live successor journal for the exact physical baseline.
+
+    This is only used by exact missing-preparation recovery.  It rebinds the
+    retained request to the current live successor generation when the old
+    request names an earlier member of the same immutable chain.
+    """
+    state_root = Path("/var/lib/cripta/release-controller")
+    try:
+        fields = _unit("cripta-universal-exit-consumer.service")
+        pid = int(fields["MainPID"])
+        root = Path(fields["WorkingDirectory"])
+        ticks = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()[19]
+    except (KeyError, OSError, ValueError, IndexError):
+        return None
+    if pid <= 0 or root.name != baseline_commit:
+        return None
+    matches: list[dict[str, str]] = []
+    for path in sorted(state_root.glob("exit-successor-*.jsonl")):
+        try:
+            key = path.name.removeprefix("exit-successor-").removesuffix(".jsonl")
+            rows = [json.loads(line) for line in _protected_read(path, 1024 * 1024).splitlines()]
+            first, last = rows[0], rows[-1]
+            process = last.get("evidence", {}).get("process", {})
+            if (last.get("source_commit") == baseline_commit
+                    and last.get("dependency_digest") == dependency_digest
+                    and last.get("neighbors_unchanged") is True
+                    and last.get("trading_effect") == "NONE"
+                    and process.get("pid") == pid
+                    and str(process.get("pid_start_ticks")) == ticks
+                    and process.get("n_restarts") == 0
+                    and first.get("request_sha256") == key):
+                matches.append({
+                    "verified_prior_successor_main": first["reviewed_main"],
+                    "verified_prior_successor_request_sha256": key,
+                })
+        except (KeyError, IndexError, OSError, TypeError, ValueError):
+            continue
+    return matches[0] if len(matches) == 1 else None
 
 
 @contextmanager
