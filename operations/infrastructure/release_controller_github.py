@@ -620,6 +620,9 @@ class PublishedReleaseEvidence:
     required_checks: dict[str, str]
     ruleset_ids: tuple[int, ...]
     main_quality_run_id: int
+    # GitHub verifies this tree even when the local source mirror does not
+    # retain the squashed PR-head object.
+    merged_pr_head_tree: str | None = None
 
 
 def _exact_commit_tree(commit: str) -> str:
@@ -675,8 +678,11 @@ def published_release_evidence(publication: str) -> PublishedReleaseEvidence:
     pr = _merged_pr_for_publication(publication, main)
     pr_head = pr["head"]["sha"]
     merge_sha = pr["merge_commit_sha"]
-    if merge_sha == publication and _exact_commit_tree(pr_head) != tree:
-        raise GitHubEvidenceError("PUBLICATION_REVIEWED_TREE_DRIFT")
+    merged_pr_head_tree = None
+    if merge_sha == publication:
+        merged_pr_head_tree = _exact_commit_tree(pr_head)
+        if merged_pr_head_tree != tree:
+            raise GitHubEvidenceError("PUBLICATION_REVIEWED_TREE_DRIFT")
     checks = _status_checks(head_sha=pr_head, required=required)
     main_quality = _publication_main_quality(merge_sha)
     if current_main() != (main, main_tree):
@@ -691,6 +697,7 @@ def published_release_evidence(publication: str) -> PublishedReleaseEvidence:
         required_checks=checks,
         ruleset_ids=ruleset_ids,
         main_quality_run_id=main_quality,
+        merged_pr_head_tree=merged_pr_head_tree,
     )
 
 

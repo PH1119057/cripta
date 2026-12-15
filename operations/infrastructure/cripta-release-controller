@@ -1192,6 +1192,7 @@ def _verify_job_management_recovery_delta(
 def _verify_preparation_ancestor(
     pinned: str, pinned_tree: str, preparation: str,
     current: str, current_tree: str, merged_pr_head: str,
+    *, merged_pr_head_tree: str | None = None,
 ) -> None:
     """Accept a sealed preparation only beneath one verified current main.
 
@@ -1211,7 +1212,18 @@ def _verify_preparation_ancestor(
         or _git("merge-base", preparation, current) != preparation
     ):
         raise ControllerError("JOB_MANAGEMENT_RECOVERY_SOURCE")
-    merged_pr_ancestor = _git("merge-base", merged_pr_head, current) == merged_pr_head
+    try:
+        merged_pr_ancestor = _git("merge-base", merged_pr_head, current) == merged_pr_head
+    except ControllerError:
+        # A squash merge may leave the PR head absent from the operational
+        # source mirror. published_release_evidence has already verified the
+        # exact PR-head tree against current main through GitHub; combined
+        # with the preparation ancestor proof above, that is the equivalent
+        # immutable squash proof without fetching a PR ref into production.
+        merged_pr_ancestor = (
+            merged_pr_head_tree is not None
+            and merged_pr_head_tree == current_tree
+        )
     if not merged_pr_ancestor:
         # A squash merge does not retain the PR head as a commit ancestor.
         # Prove the equivalent graph using current main's first parent as the
@@ -1343,6 +1355,7 @@ def _verified_job_management_recovery(pinned: str, pinned_tree: str) -> tuple[st
         _verify_preparation_ancestor(
             pinned, pinned_tree, commit, current, current_tree,
             publication.merged_pr_head,
+            merged_pr_head_tree=publication.merged_pr_head_tree,
         )
         commit, tree = current, current_tree
         recovered_to_current = True
