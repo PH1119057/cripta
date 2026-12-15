@@ -3472,7 +3472,7 @@ def _exit_successor_inputs(
                 expected=(plan["baseline_commit"], plan["dependency_digest"]),
                 reviewed_main=reviewed_main, git_bytes=git_bytes, backup_root=backup_root,
                 observation_only=True, state_root=state_root,
-                historical_successor=True,
+                historical_successor=_EXIT_LINEAGE_REPAIR.get() is None,
             )
             _need(selected.reviewed_main == plan["prior_successor_main"]
                   and selected.plan["prior_binding_main"] == plan["prior_binding_main"]
