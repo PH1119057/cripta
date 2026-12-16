@@ -5202,7 +5202,9 @@ def test_ws_file_observation_rejects_invalid_no_latch_or_recovery(defect):
         baseline["evidence"]["sub_ws_technical"]["release"] = "a" * 40
     else:
         row["evidence"]["units"]["0"]["dispatch"] = True
-    with pytest.raises(RuntimeError, match="WS_FILE_OBSERVATION_DRIFT|SUCCESSOR_OBSERVATION_DISPATCH"):
+    with pytest.raises(
+        RuntimeError, match="WS_FILE_OBSERVATION_DRIFT|SUCCESSOR_OBSERVATION_DISPATCH",
+    ):
         stage._ws_file_observation(row, baseline, started=stage.time.time() - 1, previous=0)
 
 
