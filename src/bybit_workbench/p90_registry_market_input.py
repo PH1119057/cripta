@@ -160,16 +160,14 @@ def _quote_ref_age_only(pin: ExitPublicationPin, symbol: str, observed_at: datet
     ):
         return False
     try:
-        stamps = tuple(
-            datetime.fromisoformat(value) if isinstance(value, str) else value
-            for value in (ref.get("observed_second"), ref.get("source_time_max"))
-        )
-        if observed_at.utcoffset() != timedelta(0) or any(
-            not isinstance(value, datetime) or value.utcoffset() != timedelta(0)
-            for value in stamps
-        ):
+        if observed_at.utcoffset() != timedelta(0):
             return False
-        ages = tuple(observed_at - value for value in stamps)
+        ages: list[timedelta] = []
+        for raw in (ref.get("observed_second"), ref.get("source_time_max")):
+            value = datetime.fromisoformat(raw) if isinstance(raw, str) else raw
+            if not isinstance(value, datetime) or value.utcoffset() != timedelta(0):
+                return False
+            ages.append(observed_at - value)
     except (TypeError, ValueError, OverflowError):
         return False
     return all(age >= timedelta(0) for age in ages) and any(
