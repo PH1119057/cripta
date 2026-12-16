@@ -311,6 +311,7 @@ class BindingOwner:
     prior_readonly: bool = False
     prior_pythonpath_exact: str | None = None
     entry_imports: bool = False
+    entry_reader_delivery: bool = False
 
     def python_at(self, root: Path) -> Path:
         return root / self.legacy_python
@@ -811,6 +812,12 @@ _TRADING_SUB = "ta-853ac5fcd58185697396d33cd57459fa"
 _TRADING_MAIN = "ta-2122c81ecff14f3b85b102db605212f7"
 _TRADING_ENTRY = "operations/connectivity/universal_entry_consumer.py"
 _TRADING_PRIVATE = "operations/connectivity/private_runtime.py"
+_ENTRY_READER_SOURCE = "src/bybit_workbench/p90_registry_entry_input.py"
+_ENTRY_READER_DELIVERY = b'ENTRY_READER_CREDENTIAL_DELIVERY = "SYSTEMD_ENCRYPTED_ROLE_V1"'
+_ENTRY_READER_ROLES = {
+    "ENTRY_MAIN": "cripta_registry_entry_main",
+    "ENTRY_SUB": "cripta_registry_entry_sub",
+}
 _TRADING_ENTRY_OWNERS = {
     "ENTRY_MAIN": BindingOwner(
         "ENTRY_MAIN", "cripta-universal-entry-consumer.service", "entry_main",
@@ -990,10 +997,11 @@ def owner_binding(owner: BindingOwner, old: bytes, root: Path, dependency: Path)
     if owner.component in _TRADING_ENTRY_OWNERS:
         _need(root == _COMPONENTS / owner.root_name / "releases" / root.name,
               "BIND_ENTRY_ROOT")
-        return trading_dependency_binding(
+        binding = trading_dependency_binding(
             component="ENTRY", unit=owner.unit, sub=_TRADING_SUB, prior=old,
             source_commit=root.name, dependency_digest=dependency.name,
         )
+        return _entry_reader_unit(owner, binding)
     suffix = (" " + " ".join(owner.argv)) if owner.argv else ""
     current = owner.legacy_root / "current"
     prior = (f"ExecStart={owner.python_at(current)} {current / owner.entry}"
@@ -1029,6 +1037,26 @@ def owner_binding(owner: BindingOwner, old: bytes, root: Path, dependency: Path)
         + str(root / owner.script_name) + suffix + "\n"
     ).encode("ascii")
     return old.replace(prior, new, 1)
+
+
+def _entry_reader_unit(owner: BindingOwner, binding: bytes) -> bytes:
+    """Render the proposed unit contract without reading or provisioning secrets.
+
+    Approved credential delivery and actual SCRAM authentication are
+    separate prerequisites. Historical artifacts retain exact unit bytes.
+    """
+    if not owner.entry_reader_delivery:
+        return binding
+    _need(owner.component in _ENTRY_READER_ROLES
+          and owner.unit == _TRADING_ENTRY_OWNERS[owner.component].unit
+          and _ENTRY_READER_SOURCE in owner.local_sources, "ENTRY_READER_UNIT_SCOPE")
+    _need(binding.count(b"[Service]\n") == 1 and not re.search(
+        rb"(?m)^\s*(?:LoadCredential(?:Encrypted)?|SetCredential(?:Encrypted)?|ImportCredential)\s*=",
+        binding,
+    ), "ENTRY_READER_UNIT_CREDENTIAL_DRIFT")
+    line = ("LoadCredentialEncrypted=registry-reader-password:"
+            + _ENTRY_READER_ROLES[owner.component] + "\n").encode("ascii")
+    return binding.replace(b"[Service]\n", b"[Service]\n" + line, 1)
 
 
 def trading_dependency_binding(
@@ -2768,7 +2796,9 @@ def _entry_successor_sources(
     sources = archive_files(git_bytes("archive", "--format=tar", commit, "--", "src"))
     _need(all(name.startswith("src/") for name in sources)
           and "src/bybit_workbench/__init__.py" in sources, "SUCCESSOR_ENTRY_SOURCE_CLOSURE")
-    return replace(owner, local_sources=tuple(sorted(sources))), sources
+    delivery = _ENTRY_READER_DELIVERY in sources.get(_ENTRY_READER_SOURCE, b"").splitlines()
+    return replace(owner, local_sources=tuple(sorted(sources)),
+                   entry_reader_delivery=delivery), sources
 
 
 def _ordinary_successor_predecessor(
@@ -2875,6 +2905,8 @@ def _ordinary_successor_source_plan(
     is_entry = owner.component in _TRADING_ENTRY_OWNERS
     if is_entry:
         candidate_owner, sources = _entry_successor_sources(owner, commit, git_bytes)
+        _need(not prior_owner.entry_reader_delivery or candidate_owner.entry_reader_delivery,
+              "SUCCESSOR_ENTRY_READER_DELIVERY_REMOVED")
     else:
         sources = {name: git_bytes("show", commit + ":" + name)
                    for name in candidate_owner.local_sources}
@@ -10391,7 +10423,9 @@ def _file_successor_owner_matches(owner: BindingOwner) -> bool:
     if owner.component == "RUNTIME_RECOVERY_SUPERVISOR":
         return owner in (registered, _successor_owner(registered))
     if owner.component in _TRADING_ENTRY_OWNERS:
-        return (owner == replace(registered, local_sources=owner.local_sources)
+        return (owner == replace(registered, local_sources=owner.local_sources,
+                                 entry_reader_delivery=owner.entry_reader_delivery)
+                and (not owner.entry_reader_delivery or _ENTRY_READER_SOURCE in owner.local_sources)
                 and tuple(sorted(set(owner.local_sources))) == owner.local_sources
                 and all(name.startswith("src/") for name in owner.local_sources)
                 and "src/bybit_workbench/__init__.py" in owner.local_sources)
