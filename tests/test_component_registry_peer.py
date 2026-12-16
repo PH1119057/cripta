@@ -255,3 +255,75 @@ def test_successor_retains_unaffected_transitional_admission():
     decision = resolve_receipt_input(receipt=body, consumer=candidate, requirement=required)
     assert decision.state == ResolutionState.BLOCKED_INPUT_CONTRACT
     assert decision.reason == "PROVIDER_TRANSITIONAL_ADMISSION"
+
+
+def test_lineage_acceptance_retains_physical_release_and_peer_roundtrip():
+    from bybit_workbench.component_compatibility_registry import (
+        ResolutionState,
+        resolve_receipt_input,
+    )
+
+    prior = transitional_plan()
+    candidate = writer.build_lineage_acceptance_plan(
+        prior=prior, generation_id="g2", proof_sha256={"provider": "1"*64},
+    )
+    assert candidate.previous_generation == prior.generation_id
+    assert candidate.releases == prior.releases
+    assert candidate.contracts == prior.contracts
+    assert candidate.resolutions == prior.resolutions
+    assert [row[:3] for row in candidate.members] == [row[:3] for row in prior.members]
+    assert not writer.plan_admission(candidate)
+    assert writer.plan_lineage(candidate) == {"provider": "1"*64}
+    assert decode_plan(receipts.parse(canonical(wire_plan(candidate)))) == candidate
+    assert writer.plan_admission(prior)
+    body = receipts.parse(dict(candidate.receipts)["consumer"])
+    assert "provider_admission" not in body["resolutions"][0]
+    assert resolve_receipt_input(
+        receipt=body, consumer=ComponentRelease(*prior.releases[0][:5]),
+        requirement=writer.contracts_from_rows(prior.contracts)[1][0],
+    ).state == ResolutionState.COMPATIBLE
+
+
+@pytest.mark.parametrize("proofs", [{}, {"foreign": "1"*64}, {"consumer": "1"*64},
+                                    {"provider": "1"*63}, {"provider": True}])
+def test_lineage_acceptance_rejects_wrong_scope_or_digest(proofs):
+    with pytest.raises(RegistryWriteBlocked, match="LINEAGE"):
+        writer.build_lineage_acceptance_plan(
+            prior=transitional_plan(), generation_id="g2", proof_sha256=proofs,
+        )
+
+
+@pytest.mark.parametrize("fault", ["missing", "digest", "wrong-component", "admission"])
+def test_lineage_acceptance_peer_rejects_unsealed_proof_changes(fault):
+    prior = transitional_plan()
+    candidate = writer.build_lineage_acceptance_plan(
+        prior=prior, generation_id="g2", proof_sha256={"provider": "1"*64},
+    )
+    value = wire_plan(candidate)
+    if fault == "missing":
+        del value["lineage"]
+    elif fault == "digest":
+        value["lineage"]["provider"] = "2"*64
+    elif fault == "wrong-component":
+        value["lineage"] = {"consumer": "1"*64}
+    else:
+        value["admission"] = writer.plan_admission(prior)
+    with pytest.raises(RegistryWriteBlocked):
+        decode_plan(value)
+
+
+def test_unrelated_successor_preserves_lineage_acceptance():
+    from dataclasses import replace
+
+    prior = writer.build_lineage_acceptance_plan(
+        prior=transitional_plan(), generation_id="g2", proof_sha256={"provider": "1"*64},
+    )
+    _, required = writer.contracts_from_rows(prior.contracts)
+    release = ComponentRelease("consumer", "v2", "1"*40, "2"*64, "3"*64)
+    candidate = writer.build_successor_plan(
+        prior=prior, generation_id="g3", candidate=release, provided=(),
+        required=(replace(required[0], release_id=release.release_id),),
+        installed_at=datetime(2026, 12, 16, tzinfo=UTC),
+    )
+    assert writer.plan_lineage(candidate) == writer.plan_lineage(prior)
+    assert decode_plan(wire_plan(candidate)) == candidate

@@ -486,13 +486,16 @@ class DependencyRegistryWriter:
     def _roots(self, index: bytes | None) -> dict[str, Path]:
         if index is None:
             return {}
-        return {
-            component: verify_bundle(
-                self.parent, member["release"]["dependency_closure_digest"],
-                owner_uid=self.owner_uid,
-            )
-            for component, member in json.loads(index)["members"].items()
-        }
+        # Verify each immutable dependency bundle once per readback, never cache
+        # across calls. Every process still receives its own loaded mapping check.
+        verified: dict[str, Path] = {}
+        roots: dict[str, Path] = {}
+        for component, member in json.loads(index)["members"].items():
+            key = member["release"]["dependency_closure_digest"]
+            if key not in verified:
+                verified[key] = verify_bundle(self.parent, key, owner_uid=self.owner_uid)
+            roots[component] = verified[key]
+        return roots
 
     def _loaded(self, index: bytes | None, pids: Mapping[str, tuple[int, ...]]) -> None:
         roots = self._roots(index)

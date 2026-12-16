@@ -15,6 +15,7 @@ import re
 import stat
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -63,6 +64,111 @@ def _index_name(generation: str) -> str:
 
 def _receipt_name(generation: str, component: str) -> str:
     return "receipt-" + digest(canonical([generation, component])) + ".json"
+
+
+_LINEAGE_COMPONENTS = {
+    "ENTRY_OBSERVER": "cripta-universal-entry-observer.service",
+    "RUNTIME_RECOVERY_SUPERVISOR": "cripta-runtime-recovery-supervisor.service",
+}
+
+
+def _hex(value: Any, length: int) -> bool:
+    return isinstance(value, str) and re.fullmatch("[a-f0-9]{" + str(length) + "}", value) is not None
+
+
+def _utc(value: Any) -> datetime:
+    need(isinstance(value, str), "LINEAGE_TIME")
+    try:
+        result = datetime.fromisoformat(value)
+    except (TypeError, ValueError) as exc:
+        raise ReceiptBlocked("COMPONENT_REGISTRY_RECEIPT_LINEAGE_TIME") from exc
+    need(result.utcoffset() == timedelta(0), "LINEAGE_TIME")
+    return result
+
+
+def validate_lineage_proof(proof: dict[str, Any]) -> None:
+    """Validate the controller's immutable current-invocation evidence envelope.
+
+    The protected collector, not these data fields alone, proves physical role,
+    actor, contract, history, neighbors and the actual recovery event.
+    """
+    need(set(proof) == {
+        "schema", "state", "component", "release", "prior_generation",
+        "prior_receipt_sha256", "shadow_sha256", "reviewed_main", "inventory_sha256",
+        "boot_id", "process", "selection_journal_sha256", "window", "role",
+        "neighbors_sha256", "activation_authority", "financial_readiness",
+    } and type(proof["schema"]) is int and proof["schema"] == 1
+         and proof["state"] == "CURRENT_INVOCATION_ACCEPTED"
+         and isinstance(proof["component"], str)
+         and proof["component"] in _LINEAGE_COMPONENTS
+         and proof["activation_authority"] is False
+         and proof["financial_readiness"] == "NOT_CHECKED_HERE", "LINEAGE_SCOPE")
+    component = proof["component"]
+    release, process, window, role = (proof[key] for key in ("release", "process", "window", "role"))
+    need(isinstance(release, dict) and set(release) == {
+        "component_id", "release_id", "source_commit", "artifact_digest",
+        "dependency_closure_digest",
+    } and release["component_id"] == component and isinstance(release["release_id"], str)
+         and bool(release["release_id"]) and _hex(release["source_commit"], 40)
+         and all(_hex(release[key], 64) for key in ("artifact_digest", "dependency_closure_digest"))
+         and isinstance(proof["prior_generation"], str) and bool(proof["prior_generation"])
+         and _hex(proof["reviewed_main"], 40)
+         and all(_hex(proof[key], 64) for key in (
+             "prior_receipt_sha256", "shadow_sha256", "inventory_sha256",
+             "selection_journal_sha256", "neighbors_sha256",
+         )), "LINEAGE_IDENTITY")
+    need(isinstance(proof["boot_id"], str)
+         and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", proof["boot_id"])
+         is not None and isinstance(process, dict) and set(process) == {
+             "unit", "pid", "start_ticks", "n_restarts", "invocation_id",
+         } and process["unit"] == _LINEAGE_COMPONENTS[component]
+         and type(process["pid"]) is int and process["pid"] > 0
+         and isinstance(process["start_ticks"], str) and process["start_ticks"].isdigit()
+         and int(process["start_ticks"]) > 0
+         and type(process["n_restarts"]) is int and process["n_restarts"] >= 0
+         and _hex(process["invocation_id"], 32)
+         and process["invocation_id"] != "0"*32, "LINEAGE_PROCESS")
+    need(isinstance(window, dict) and set(window) == {
+        "started_at", "ended_at", "seconds", "samples", "max_gap_seconds",
+    } and type(window["seconds"]) in (int, float) and 1800 <= window["seconds"] <= 3300
+         and type(window["samples"]) is int and window["samples"] >= 41
+         and type(window["max_gap_seconds"]) in (int, float)
+         and 0 < window["max_gap_seconds"] <= 45
+         and window["seconds"] <= (window["samples"] - 1) * window["max_gap_seconds"] + 1,
+         "LINEAGE_STABILITY")
+    begin, end = _utc(window["started_at"]), _utc(window["ended_at"])
+    need(abs((end-begin).total_seconds() - window["seconds"]) <= 5, "LINEAGE_CLOCK")
+    need(isinstance(role, dict), "LINEAGE_ROLE")
+    if component == "ENTRY_OBSERVER":
+        need(set(role) == {
+            "state", "source_session_id", "first_publication", "last_publication",
+            "initial_checkpoint_sha256", "terminal_checkpoint_sha256",
+            "history_preserved", "unique_owner_verified",
+        } and role["state"] == "R06_PG_NO_ORDER_SOURCE_ONLY"
+             and _hex(role["source_session_id"], 32)
+             and type(role["first_publication"]) is int
+             and type(role["last_publication"]) is int
+             and 0 < role["first_publication"] < role["last_publication"]
+             and _hex(role["initial_checkpoint_sha256"], 64)
+             and _hex(role["terminal_checkpoint_sha256"], 64)
+             and role["initial_checkpoint_sha256"] != role["terminal_checkpoint_sha256"]
+             and role["history_preserved"] is True and role["unique_owner_verified"] is True,
+             "LINEAGE_OBSERVER_ROLE")
+    else:
+        need(set(role) == {
+            "state", "journal_sha256", "schema_sha256", "event_id", "release",
+            "blocked_at", "recovered_at", "process_started_at", "first_mtime_ms",
+            "last_mtime_ms", "liveness_max_age_seconds", "no_dispatch",
+        } and role["state"] == "OBSERVE_ONLY" and _hex(role["journal_sha256"], 64)
+             and _hex(role["schema_sha256"], 64) and _hex(role["release"], 40)
+             and type(role["event_id"]) is int and role["event_id"] > 0
+             and type(role["first_mtime_ms"]) is int and type(role["last_mtime_ms"]) is int
+             and 0 < role["first_mtime_ms"] < role["last_mtime_ms"]
+             and role["last_mtime_ms"] - role["first_mtime_ms"] >= 1770000
+             and role["liveness_max_age_seconds"] == 60 and role["no_dispatch"] is True,
+             "LINEAGE_RECOVERY_ROLE")
+        need(_utc(role["process_started_at"]) <= _utc(role["blocked_at"])
+             <= _utc(role["recovered_at"]) <= end, "LINEAGE_RECOVERY_EVENT_TIME")
 
 
 class _ReceiptFiles:
@@ -404,6 +510,45 @@ class ReceiptDirectory(_ReceiptFiles):
         parse(value)
         self._write("transition-" + request + "-" + phase + ".json", value, immutable=True)
 
+    def _lineage_prior(self, proof: dict[str, Any]) -> None:
+        validate_lineage_proof(proof)
+        raw = self._read(_index_name(proof["prior_generation"]))
+        need(raw is not None, "LINEAGE_PRIOR_INDEX")
+        assert raw is not None
+        index = parse(raw)
+        component = proof["component"]
+        body = self._pending_member(index, component, proof["release"])
+        need(index["members"][component]["receipt_digest"] == proof["prior_receipt_sha256"]
+             and body.get("admission", {}).get("status") == "TRANSITIONAL_ACCEPTED"
+             and body["admission"].get("lineage") == "TRANSITIONAL_UNVERIFIED",
+             "LINEAGE_PRIOR_ADMISSION")
+
+    def record_lineage_proof(self, raw: bytes) -> str:
+        """Seal independently collected role evidence before registry prepare."""
+        proof = parse(raw)
+        self._lineage_prior(proof)
+        active = self.active()
+        need(active is not None and self.pending() is None, "LINEAGE_PRIOR_SELECTION")
+        assert active is not None
+        need(parse(active)["generation_id"] == proof["prior_generation"]
+             and parse(active)["members"][proof["component"]]["receipt_digest"]
+             == proof["prior_receipt_sha256"], "LINEAGE_PRIOR_SELECTION")
+        self.verify_index(active)
+        key = digest(raw)
+        self._write("lineage-" + key + ".json", raw, immutable=True)
+        need(self.read_lineage_proof(key, proof["release"]) == proof, "LINEAGE_READBACK")
+        return key
+
+    def read_lineage_proof(self, key: str, release: dict[str, Any]) -> dict[str, Any]:
+        need(_hex(key, 64), "LINEAGE_PROOF_DIGEST")
+        raw = self._read("lineage-" + key + ".json")
+        need(raw is not None and digest(raw) == key, "LINEAGE_PROOF_MISSING_OR_DRIFT")
+        assert raw is not None
+        proof = parse(raw)
+        self._lineage_prior(proof)
+        need(proof["release"] == release, "LINEAGE_PROOF_RELEASE")
+        return proof
+
     def stage(self, index: bytes, receipts: dict[str, bytes]) -> None:
         need(self.pending() is None, "RECONCILE_REQUIRED")
         value = parse(index)
@@ -431,6 +576,9 @@ class ReceiptDirectory(_ReceiptFiles):
             body = parse(raw)
             need(body["generation_id"] == generation and body["release"] == member["release"]
                  and body["release"]["component_id"] == component, "MEMBER_IDENTITY")
+            if "lineage_proof_sha256" in body:
+                need("admission" not in body, "LINEAGE_ADMISSION_CONFLICT")
+                self.read_lineage_proof(body["lineage_proof_sha256"], member["release"])
 
     def begin(self, previous: bytes | None, candidate: bytes) -> bytes:
         """Fence must reach durable storage BEFORE the controller changes DB selection."""

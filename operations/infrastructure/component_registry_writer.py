@@ -86,12 +86,26 @@ def plan_admission(plan: RegistryPlan) -> dict[str, dict[str, Any]]:
     return result
 
 
+def plan_lineage(plan: RegistryPlan) -> dict[str, str]:
+    """Extract exact current-invocation acceptance references from sealed bodies."""
+    result: dict[str, str] = {}
+    for component, raw in plan.receipts:
+        body = parse(raw)
+        if "lineage_proof_sha256" in body:
+            value = body["lineage_proof_sha256"]
+            _need(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+                  is not None, "LINEAGE_PROOF_DIGEST")
+            result[component] = value
+    return result
+
+
 def build_plan(
     *, generation_id: str, previous_generation: str | None,
     selected: tuple[ActiveSelection, ...], provided: tuple[ProvidedContract, ...],
     required: tuple[RequiredContract, ...], installed_at: dict[str, datetime],
     rollback_of: str | None = None,
     admission: Mapping[str, Mapping[str, Any]] | None = None,
+    lineage: Mapping[str, str] | None = None,
 ) -> RegistryPlan:
     """Build the candidate graph from independently attested artifact identities.
 
@@ -100,6 +114,10 @@ def build_plan(
     """
     releases_by_component = {s.release.component_id: s.release for s in selected}
     admissions = dict(admission or {})
+    proofs = dict(lineage or {})
+    _need(set(proofs) <= set(releases_by_component) and not set(proofs) & set(admissions)
+          and all(isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value)
+                  is not None for value in proofs.values()), "LINEAGE_PROOF_SCOPE")
     _need(set(admissions) <= set(releases_by_component), "ADMISSION_COMPONENT_SCOPE")
     for component, value in admissions.items():
         _need(isinstance(value, Mapping) and set(value) == {
@@ -180,6 +198,8 @@ def build_plan(
         }
         if component in admissions:
             body["admission"] = admissions[component]
+        if component in proofs:
+            body["lineage_proof_sha256"] = proofs[component]
         raw = canonical(body)
         receipt_rows.append((component, raw))
         members.append((component, release.release_id, installed, digest(raw)))
@@ -238,18 +258,55 @@ def build_successor_plan(
     # Every unchanged component retains the exact restrictions of the prior plan.
     admission = plan_admission(prior)
     admission.pop(component, None)
+    lineage = plan_lineage(prior)
+    lineage.pop(component, None)
     plan = build_plan(
         generation_id=generation_id, previous_generation=prior.generation_id,
         selected=tuple(ActiveSelection(generation_id, release, generation_id, release)
                        for release in old.values()),
         provided=(*keep_p, *provided), required=(*keep_r, *required), installed_at=times,
-        admission=admission,
+        admission=admission, lineage=lineage,
     )
     _need(tuple(row for row in plan.releases if row[0] != component)
           == tuple(row for row in prior.releases if row[0] != component)
           and tuple(row for row in plan.contracts if row[0] != component)
           == tuple(row for row in prior.contracts if row[0] != component),
           "SUCCESSOR_UNCHANGED_CONTRACT")
+    _need(all(row[-2] != ResolutionState.BLOCKED_INPUT_CONTRACT.value
+              for row in plan.resolutions), "REQUIRED_INPUT_BLOCKED")
+    return plan
+
+
+def build_lineage_acceptance_plan(
+    *, prior: RegistryPlan, generation_id: str, proof_sha256: Mapping[str, str],
+) -> RegistryPlan:
+    """Derive a receipt-only successor; never invent a new installed artifact.
+
+    The trusted controller must independently collect and verify the protected
+    invocation proofs before preparing this plan. This pure function grants no
+    authority, writes no registry state, and does not replace physical readback.
+    """
+    admission = plan_admission(prior)
+    _need(bool(proof_sha256) and set(proof_sha256) <= set(admission),
+          "LINEAGE_ACCEPTANCE_SCOPE")
+    lineage = plan_lineage(prior)
+    for component, proof in proof_sha256.items():
+        admission.pop(component)
+        lineage[component] = proof
+    releases = tuple(ComponentRelease(*row[:5]) for row in prior.releases)
+    provided, required = contracts_from_rows(prior.contracts)
+    plan = build_plan(
+        generation_id=generation_id, previous_generation=prior.generation_id,
+        selected=tuple(ActiveSelection(generation_id, release, generation_id, release)
+                       for release in releases),
+        provided=provided, required=required,
+        installed_at={row[0]: row[2] for row in prior.members},
+        admission=admission, lineage=lineage,
+    )
+    _need(plan.releases == prior.releases and plan.contracts == prior.contracts
+          and plan.resolutions == prior.resolutions
+          and tuple(row[:3] for row in plan.members) ==
+          tuple(row[:3] for row in prior.members), "LINEAGE_ACCEPTANCE_GRAPH_DRIFT")
     _need(all(row[-2] != ResolutionState.BLOCKED_INPUT_CONTRACT.value
               for row in plan.resolutions), "REQUIRED_INPUT_BLOCKED")
     return plan
@@ -351,8 +408,8 @@ class RegistryDatabase:
               "IMMUTABLE_CONTRACT_DRIFT")
 
     @staticmethod
-    def _prepare_admission(db: Any, generation: str) -> dict[str, dict[str, Any]]:
-        """Read immutable admission evidence from the existing PREPARE event."""
+    def _prepare_evidence(db: Any, generation: str) -> dict[str, Any]:
+        """Read immutable admission/acceptance evidence from the existing PREPARE event."""
         event_id = digest(canonical([generation, "PREPARE"]))
         row = db.execute(
             "SELECT generation_id,event_kind,evidence FROM "
@@ -360,11 +417,22 @@ class RegistryDatabase:
         ).fetchone()
         _need(row is not None and row[:2] == (generation, "PREPARE")
               and isinstance(row[2], dict), "PREPARE_EVENT_MISSING")
-        body = row[2]
-        admission = body.get("admission", {})
+        return row[2]
+
+    @classmethod
+    def _prepare_admission(cls, db: Any, generation: str) -> dict[str, dict[str, Any]]:
+        admission = cls._prepare_evidence(db, generation).get("admission", {})
         _need(isinstance(admission, dict)
               and all(isinstance(v, dict) for v in admission.values()), "ADMISSION_METADATA")
         return admission
+
+    @classmethod
+    def _prepare_lineage(cls, db: Any, generation: str) -> dict[str, str]:
+        lineage = cls._prepare_evidence(db, generation).get("lineage", {})
+        _need(isinstance(lineage, dict)
+              and all(isinstance(v, str) and re.fullmatch(r"[a-f0-9]{64}", v)
+                      is not None for v in lineage.values()), "LINEAGE_PROOF_DIGEST")
+        return lineage
 
     @staticmethod
     def _event(db: Any, plan: RegistryPlan, kind: str, *, verify_only: bool = False) -> None:
@@ -380,6 +448,9 @@ class RegistryDatabase:
             admission = plan_admission(plan)
             if admission:
                 evidence["admission"] = admission
+            lineage = plan_lineage(plan)
+            if lineage:
+                evidence["lineage"] = lineage
         if not verify_only:
             db.execute(
                 "INSERT INTO component_registry.compatibility_event "
@@ -447,6 +518,8 @@ class RegistryDatabase:
               "ROLLBACK_RESOLUTION_DRIFT")
         _need(plan_admission(plan) == self._prepare_admission(db, target),
               "ROLLBACK_ADMISSION_DRIFT")
+        _need(plan_lineage(plan) == self._prepare_lineage(db, target),
+              "ROLLBACK_LINEAGE_DRIFT")
 
     def prepare(self, plan: RegistryPlan, previous: bytes | None) -> str:
         """Durable candidate, no activation; an exact resume is idempotent."""
@@ -557,6 +630,7 @@ class RegistryDatabase:
                 provided=provided, required=required,
                 installed_at={row[0]: row[2] for row in members},
                 admission=self._prepare_admission(db, generation),
+                lineage=self._prepare_lineage(db, generation),
             )
             _need(plan.index == expected, "ACTIVE_GRAPH_DERIVATION")
             self._verify_generation_rows(db, plan)

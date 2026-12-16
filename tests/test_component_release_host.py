@@ -2825,13 +2825,32 @@ def test_controller_accepts_initial_registry_terminal_result():
     assert '"COMPONENT_REGISTRY_INITIAL_ACCEPTED"' in controller
 
 
-def test_full_registry_shadow_is_the_current_reviewed_selector():
+def test_current_lineage_is_the_current_reviewed_selector():
     request = (Path(__file__).resolve().parents[1] /
                "operations/infrastructure/component_release_request.json")
     assert json.loads(request.read_bytes()) == {
         "schema_version": 6,
-        "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW",
+        "operation": "ACCEPT_CURRENT_COMPONENT_LINEAGE",
+        "shadow_sha256": "87bc61fdef7a073511663007269e0d85e5f9e0efc387ba9ded98124632e4f697",
+        "prior_generation": "initial-865-20261214",
     }
+
+
+def test_lineage_selector_dispatches_only_fixed_acceptance(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    raw = host._json({"schema_version": 6, "operation": "ACCEPT_CURRENT_COMPONENT_LINEAGE"})
+    accept = Mock(return_value="COMPONENT_RUNTIME_ACCEPTED")
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_accept_current_component_lineage", accept)
+    monkeypatch.setattr(host, "_load_dependency_prepare",
+                        Mock(side_effect=AssertionError("no component actuator")))
+    args = dict(reviewed_main="a"*40, git_bytes=Mock(), source_check=Mock(),
+                state_root=tmp_path, backup_root=tmp_path, lock_path=tmp_path / "lock")
+    assert host.run_component_release(raw, **args) == "COMPONENT_RUNTIME_ACCEPTED"
+    accept.assert_called_once_with(raw, **args)
+    with pytest.raises(RuntimeError, match="REGISTRY_LINEAGE_CALLBACK_SCOPE"):
+        host.run_component_release(raw, registry_evidence=Mock(), **args)
 
 
 

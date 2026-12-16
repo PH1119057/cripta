@@ -162,6 +162,24 @@ class ClosureTests(unittest.TestCase):
             adapter.prepare(plan)
         self.assertEqual(writer.prepare.call_count, 1)
 
+    def test_shared_bundle_verified_once_per_call_and_each_process_checked(self):
+        root = self.seal()
+        index = json.dumps({"members": {c: {"release": {
+            "dependency_closure_digest": self.digest,
+        }} for c in ("entry", "recovery")}}).encode()
+        adapter = dep.DependencyRegistryWriter(Mock(), self.parent, owner_uid=self.uid)
+        with (patch.object(dep, "verify_bundle", wraps=dep.verify_bundle) as bundle,
+              patch.object(dep, "verify_loaded") as loaded):
+            adapter._loaded(index, {"entry": (42,), "recovery": (43,)})
+            bundle.assert_called_once_with(self.parent, self.digest, owner_uid=self.uid)
+            self.assertEqual(loaded.call_count, 2)
+            loaded.assert_any_call(root, 42)
+            loaded.assert_any_call(root, 43)
+            (root / "usr/bin/python").chmod(0o755)
+            with self.assertRaisesRegex(dep.DependencyClosureBlocked, "FILE_MODE"):
+                adapter._loaded(index, {"entry": (42,), "recovery": (43,)})
+            self.assertEqual(bundle.call_count, 2)
+
     def test_running_system_interpreter_is_not_pinned(self):
         root = self.seal()
         with self.assertRaisesRegex(dep.DependencyClosureBlocked, "LOADER"):

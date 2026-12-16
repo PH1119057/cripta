@@ -2069,3 +2069,43 @@ def test_transitional_publication_does_not_relabel_observation_receipts(tmp_path
     assert audit["observation_index_digest"] == backfill.digest(observed.index)
     assert audit["activation_authority"] is False
     assert store.pending() is None and store.active() is None
+
+
+@pytest.mark.parametrize("fault", [
+    "none", "pid", "ticks", "restarts", "invocation", "boot", "journal",
+])
+def test_current_lineage_is_bound_to_the_exact_invocation(monkeypatch, fault):
+    from dataclasses import replace
+
+    import component_release_host as host
+
+    physical = replace(member("ENTRY_OBSERVER"), selection_kind="OBSERVER_INVOCATION_OBSERVED",
+                       selection_journal_sha256="f"*64)
+    process = physical.processes[0]
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    proof = {
+        "component": physical.component,
+        "selection_journal_sha256": physical.selection_journal_sha256,
+        "boot_id": boot,
+        "process": {"unit": process.unit, "pid": process.pid,
+                    "start_ticks": process.start_ticks, "n_restarts": process.n_restarts,
+                    "invocation_id": "a"*32},
+    }
+    if fault == "pid":
+        proof["process"]["pid"] += 1
+    elif fault == "ticks":
+        proof["process"]["start_ticks"] = "1001"
+    elif fault == "restarts":
+        proof["process"]["n_restarts"] += 1
+    elif fault == "invocation":
+        proof["process"]["invocation_id"] = "b"*32
+    elif fault == "boot":
+        proof["boot_id"] = "different-boot"
+    elif fault == "journal":
+        proof["selection_journal_sha256"] = "e"*64
+    monkeypatch.setattr(host, "_ctl", lambda *args: "a"*32)
+    if fault == "none":
+        backfill.verify_lineage_invocation(physical, proof)
+    else:
+        with pytest.raises(backfill.BackfillBlocked, match="SELECTED_LINEAGE"):
+            backfill.verify_lineage_invocation(physical, proof)
