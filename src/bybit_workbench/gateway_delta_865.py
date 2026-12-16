@@ -77,7 +77,7 @@ def git_delta(source: Path, head: str) -> dict[str, str]:
     result = {}
     for status, raw in zip(fields[::2], fields[1::2], strict=True):
         path = raw.decode()
-        require(status in {b"A", b"D", b"M", b"T"} and raw, "DELTA_STATUS:" + path)
+        require(status in {b"A", b"D", b"M", b"T"} and bool(raw), "DELTA_STATUS:" + path)
         if status == b"D":
             result[path] = tree_blob(GLOBAL, raw).decode()
             require(git_read(source, "ls-tree", "-z", head, "--", path) == b"",
