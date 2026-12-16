@@ -312,6 +312,19 @@ class ReceiptDirectory(_ReceiptFiles):
                  "DELIVERY_FENCE_INCOMPLETE")
         self._delivery_binding()
 
+    def verify_selected_delivery(self, index: bytes) -> None:
+        """Independently re-read all selected projections, including file attributes."""
+        need(self.active() == index and self.pending() is None, "SELECTED_DRIFT")
+        self._delivery_binding()
+        if self.delivery is not None:
+            for component, raw in self._projection_rows(
+                None, index, selected=index, pending=False,
+            ):
+                need(self.delivery._read(self.delivery._name(component)) == raw,
+                     "SELECTED_DELIVERY_DRIFT")
+            self._delivery_binding()
+        need(self.active() == index and self.pending() is None, "SELECTED_DRIFT")
+
     def active(self) -> bytes | None:
         return self._read(_ACTIVE)
 

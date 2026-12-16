@@ -11,7 +11,7 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from .component_compatibility_registry import (
@@ -34,7 +34,20 @@ from .p90_component_contracts import MARKET_PUBLICATION, MARKET_QUOTE, SemanticC
 
 
 class DirectedMarketInputBlocked(RuntimeError):
-    pass
+    def __init__(self, reason: str, *, component: str | None = None,
+                 lane: str | None = None, symbol: str | None = None):
+        super().__init__(reason)
+        self.market_component = component
+        self.market_lane = lane
+        self.market_symbol = symbol
+
+
+class MarketQuoteSamplePending(DirectedMarketInputBlocked):
+    """All quote samples refused for exact, reviewed freshness predicates."""
+
+
+class MarketQuoteRefAgePending(DirectedMarketInputBlocked):
+    """The original combined ref/age refusal is proved age-only in this snapshot."""
 
 
 def selected_provider(selection: RuntimeSelection, lane: str,
@@ -129,6 +142,39 @@ _QUOTE_FRESHNESS_REFUSALS = frozenset({
 })
 
 
+def _quote_ref_age_only(pin: ExitPublicationPin, symbol: str, observed_at: datetime) -> bool:
+    """Disambiguate the pinned R10 reader's combined refusal without accepting it.
+
+    The reader's default bound is two seconds. This observation can request
+    another complete read-only snapshot, never turn stale data into evidence.
+    Unknown, mismatched, malformed or future references remain fatal.
+    """
+    if not isinstance(pin.compact_refs, dict):
+        return False
+    ref = pin.compact_refs.get("TICKER")
+    if not isinstance(ref, dict) or (
+        ref.get("source_session_id") != pin.source_session_id
+        or ref.get("instrument_id") != pin.instrument_id
+        or ref.get("external_symbol") != symbol
+        or ref.get("product_category") != "LINEAR"
+    ):
+        return False
+    try:
+        if observed_at.utcoffset() != timedelta(0):
+            return False
+        ages: list[timedelta] = []
+        for raw in (ref.get("observed_second"), ref.get("source_time_max")):
+            value = datetime.fromisoformat(raw) if isinstance(raw, str) else raw
+            if not isinstance(value, datetime) or value.utcoffset() != timedelta(0):
+                return False
+            ages.append(observed_at - value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return all(age >= timedelta(0) for age in ages) and any(
+        age > timedelta(seconds=2) for age in ages
+    )
+
+
 def attest_market_input_lanes(
     connection: Any, *, observed_at: datetime, provider: ComponentRelease,
     consumers: Mapping[str, ComponentRelease], receipts: Mapping[str, bytes],
@@ -164,20 +210,33 @@ def attest_market_input_lanes(
                 requirement=contract.requires(consumers[component], lane, "MARKET_SOURCE"),
             )
         except (KeyError, TypeError, ValueError, UnicodeError) as exc:
-            raise DirectedMarketInputBlocked("MARKET_SHADOW_RECEIPT_IDENTITY") from exc
+            raise DirectedMarketInputBlocked(
+                "MARKET_SHADOW_RECEIPT_IDENTITY", component=component, lane=lane,
+            ) from exc
         if (decision.state != ResolutionState.COMPATIBLE or decision.provider != provider
                 or (generation is not None and decision.generation_id != generation)):
-            raise DirectedMarketInputBlocked("MARKET_SHADOW_SELECTED_PROVIDER")
+            raise DirectedMarketInputBlocked(
+                "MARKET_SHADOW_SELECTED_PROVIDER", component=component, lane=lane,
+            )
         generation = decision.generation_id
         selected[(component, lane)] = hashlib.sha256(raw).hexdigest()
 
     # Independently verify actual publication identity even for a quote that
     # later refuses due to field freshness before returning its provider.
     pins = {}
+    publication_pins = {}
     for symbol in _SHADOW_SYMBOLS:
-        pin = read_market_publication_pin(connection, symbol=symbol, observed_at=observed_at)
-        verify_source(pin, provider)
+        try:
+            pin = read_market_publication_pin(connection, symbol=symbol, observed_at=observed_at)
+            verify_source(pin, provider)
+        except (ExitPublicationUnavailable, DirectedMarketInputBlocked) as exc:
+            failure: Any = exc
+            failure.market_component = "MARKET_SOURCE"
+            failure.market_lane = "market-publication"
+            failure.market_symbol = symbol
+            raise
         pins[symbol] = (pin.source_session_id, pin.publication_id)
+        publication_pins[symbol] = pin
     if len(set(pins.values())) != 1:
         raise DirectedMarketInputBlocked("MARKET_SHADOW_PUBLICATION_SPLIT")
 
@@ -196,21 +255,43 @@ def attest_market_input_lanes(
                 provider=provider, reader=reader, blocked=blocked,
             )
             if not result["same_result"]:
-                raise DirectedMarketInputBlocked("MARKET_SHADOW_DIVERGENCE:" + lane)
+                raise DirectedMarketInputBlocked(
+                    "MARKET_SHADOW_DIVERGENCE:" + lane,
+                    component=component, lane=lane, symbol=symbol,
+                )
             if result["data_available"]:
                 if result["publication_id"] != pins[symbol][1]:
-                    raise DirectedMarketInputBlocked("MARKET_SHADOW_PUBLICATION_SPLIT")
+                    raise DirectedMarketInputBlocked(
+                        "MARKET_SHADOW_PUBLICATION_SPLIT",
+                        component=component, lane=lane, symbol=symbol,
+                    )
             elif lane != "market-quote" or result["legacy_reason"] not in _QUOTE_FRESHNESS_REFUSALS:
                 reason = result["legacy_reason"]
                 safe = reason if isinstance(reason, str) and re.fullmatch(
                     r"R(?:08|10)_[A-Z0-9_:]{1,140}", reason,
                 ) else "UNCLASSIFIED"
-                raise DirectedMarketInputBlocked(
+                refusal = (
+                    MarketQuoteRefAgePending
+                    if lane == "market-quote"
+                    and safe == "R10_EXECUTION_TICKER_REF_OR_AGE_INVALID"
+                    and _quote_ref_age_only(publication_pins[symbol], symbol, observed_at)
+                    else DirectedMarketInputBlocked
+                )
+                raise refusal(
                     f"MARKET_SHADOW_INPUT_UNVERIFIED:{lane}:{symbol}:{safe}",
+                    component=component, lane=lane, symbol=symbol,
                 )
             results.append(result)
         if not any(row["data_available"] for row in results):
-            raise DirectedMarketInputBlocked("MARKET_SHADOW_NO_POSITIVE_SAMPLE:" + lane)
+            blocked_type = (
+                MarketQuoteSamplePending
+                if lane == "market-quote" and all(
+                    row["same_result"] and row["legacy_reason"] in _QUOTE_FRESHNESS_REFUSALS
+                    for row in results
+                ) else DirectedMarketInputBlocked
+            )
+            raise blocked_type("MARKET_SHADOW_NO_POSITIVE_SAMPLE:" + lane,
+                               component=component, lane=lane)
         evidence.append({
             "consumer": component, "lane": lane, "contract_id": contract.contract_id,
             "generation_id": generation, "receipt_sha256": selected[(component, lane)],

@@ -1,5 +1,4 @@
 {
   "schema_version": 6,
-  "operation": "ACTIVATE_INITIAL_COMPONENT_REGISTRY",
-  "generation_id": "initial-865-20261214"
+  "operation": "VERIFY_ACTIVE_COMPONENT_REGISTRY"
 }

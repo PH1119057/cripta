@@ -285,11 +285,13 @@ class RegistryDatabase:
         self.expected_database = expected_database
 
     @contextmanager
-    def _transaction(self) -> Iterator[Any]:
+    def _transaction(self, *, read_only: bool = False) -> Iterator[Any]:
         # An outer transaction/savepoint could report success before COMMIT.
         _need(self.db.info.transaction_status == 0, "OUTER_TRANSACTION_REQUIRED")
         with self.db.transaction():
             db = self.db
+            if read_only:
+                db.execute("SET TRANSACTION READ ONLY")
             _need(db.execute(
                 "SELECT current_user,session_user,current_database()"
             ).fetchone() == ("postgres", "postgres", self.expected_database), "DB_ACTOR")
@@ -525,7 +527,7 @@ class RegistryDatabase:
         Fixed SELECTs under the existing registry transaction/actor; no
         new generation or DML. The expected index comes from sealed receipts.
         """
-        with self._transaction() as db:
+        with self._transaction(read_only=True) as db:
             _need(self._active_index(db) == expected, "ACTIVE_GRAPH_DRIFT")
             generation = parse(expected)["generation_id"]
             state = self._generation(db, generation)
@@ -562,7 +564,7 @@ class RegistryDatabase:
             return plan
 
     def observe(self, generation_id: str) -> RegistryObservation:
-        with self._transaction() as db:
+        with self._transaction(read_only=True) as db:
             active = self._active_index(db)
             generation = self._generation(db, generation_id)
             evidence = ()
@@ -601,6 +603,7 @@ class RegistryWriter:
             member = index["members"][component]
             _need(canonical(store._pending_member(index, component, member["release"])) == raw,
                   "SELECTED_RECEIPT_DRIFT")
+        store.verify_selected_delivery(prior)
         _need(store.active() == prior and store.pending() is None, "SELECTED_GRAPH_DRIFT")
         return plan
 

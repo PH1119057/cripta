@@ -2825,13 +2825,12 @@ def test_controller_accepts_initial_registry_terminal_result():
     assert '"COMPONENT_REGISTRY_INITIAL_ACCEPTED"' in controller
 
 
-def test_initial_registry_request_is_the_current_reviewed_selector():
+def test_active_registry_readback_is_the_current_reviewed_selector():
     request = (Path(__file__).resolve().parents[1] /
                "operations/infrastructure/component_release_request.json")
     assert json.loads(request.read_bytes()) == {
         "schema_version": 6,
-        "operation": "ACTIVATE_INITIAL_COMPONENT_REGISTRY",
-        "generation_id": "initial-865-20261214",
+        "operation": "VERIFY_ACTIVE_COMPONENT_REGISTRY",
     }
 
 
