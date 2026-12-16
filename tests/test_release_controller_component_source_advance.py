@@ -7,7 +7,6 @@ import importlib.util
 import os
 import stat
 import sys
-import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
