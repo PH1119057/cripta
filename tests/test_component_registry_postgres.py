@@ -1461,6 +1461,8 @@ def test_selected_graph_readback_and_scoped_successor_pg16(registry_writer):
     writer.activate(first, verified_physical_index=first.index)
     selected = writer.selected_plan()
     assert selected == first
+    with database._transaction(read_only=True) as db:
+        assert db.execute("SHOW transaction_read_only").fetchone() == ("on",)
     source = ComponentRelease("provider", "c", "c"*40, "c"*64, "c"*64)
     contract = ProvidedContract("provider", "c", "facts", ContractVersion(1, 0, 0), "1"*64)
     candidate = build_successor_plan(
@@ -1798,8 +1800,13 @@ def test_default_registry_route_full_scope_pg16(
         locked()
         return adapter
 
-    def collect(*a):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(backfill, "_pinned_preinitial_inventory", lambda *_a: nullcontext())
+
+    def collect(*a, **kwargs):
         locked()
+        assert kwargs == {"observation_only": True}
         return state["inventory"]
 
     def load_catalogue(*a):

@@ -3035,6 +3035,64 @@ def _collect_registry_initial_attestation(
 _INITIAL_REGISTRY_GENERATION = "initial-865-20261214"
 
 
+def _verify_active_registry(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
+) -> str:
+    """Fixed read-only post-ACTIVE audit under the existing controller lock."""
+    request = json.loads(raw)
+    _need(request == {"schema_version": 6, "operation": "VERIFY_ACTIVE_COMPONENT_REGISTRY"}
+          and type(request["schema_version"]) is int, "REGISTRY_ACTIVE_AUDIT_REQUEST")
+    source_check()
+    _need(_reviewed_request_bytes(reviewed_main, _hash(raw), git_bytes) == raw,
+          "REGISTRY_ACTIVE_AUDIT_SOURCE")
+    _protected(state_root, directory=True)
+    _protected(lock_path)
+    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    os.set_inheritable(fd, False)
+    try:
+        held, current = os.fstat(fd), _protected(lock_path)
+        _need((held.st_dev, held.st_ino) == (current.st_dev, current.st_ino),
+              "REGISTRY_ACTIVE_AUDIT_LOCK_DRIFT")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        module, stage = _load_registry_inventory(
+            reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
+        )
+        with module._pinned_preinitial_inventory(state_root, backup_root):
+            adapter = _load_registry_writer(
+                reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
+            )
+            writer = adapter._writer
+            plan = writer.selected_plan()
+            inventory = _collect_registry_inventory(
+                reviewed_main, git_bytes, source_check, state_root, backup_root, lock_path, fd,
+                observation_only=True,
+            )
+            index, pids = module.selected_readback(plan.index, inventory, writer.receipts)
+            adapter._loaded(index, pids)
+            _need(set(pids) == set(stage.registered_component_scope()) and len(pids) == 23
+                  and sum(map(len, pids.values())) == 24 and len(plan.resolutions) == 28,
+                  "REGISTRY_ACTIVE_AUDIT_SCOPE")
+            _need(writer.selected_plan() == plan, "REGISTRY_ACTIVE_AUDIT_DRIFT")
+            source_check()
+            from component_registry_writer import plan_admission
+
+            data = {
+                "generation_id": plan.generation_id, "index_sha256": _hash(index),
+                "components": len(pids), "processes": sum(map(len, pids.values())),
+                "db_graph_verified": True, "sealed_receipts_verified": True,
+                "runtime_projections_verified": True, "physical_identity_verified": True,
+                "stored_resolutions": len(plan.resolutions),
+                "transitional_components": sorted(plan_admission(plan)),
+                "registry_written": False, "runtime_behavior_verified": False,
+                "activation_authority": False,
+            }
+            print("REGISTRY_ACTIVE_READBACK=" + _json(data).decode("ascii"), flush=True)
+        return "COMPONENT_STATUS_OBSERVED"
+    finally:
+        os.close(fd)
+
+
 def _parse_initial_registry_request(raw: bytes) -> str:
     try:
         value = json.loads(raw)
@@ -3860,9 +3918,14 @@ def _registry_successor_evidence(
     )
 
     def collect() -> Any:
-        return _collect_registry_inventory(
-            reviewed_main, git_bytes, source_check, state_root, backup_root, lock_path, lock_fd,
-        )
+        # The selected graph can contain an explicitly sealed transitional
+        # member. Collect under the same pinned read rail used for initial
+        # registration; selected_readback rejects any new unsealed admission.
+        with module._pinned_preinitial_inventory(state_root, backup_root):
+            return _collect_registry_inventory(
+                reviewed_main, git_bytes, source_check, state_root, backup_root, lock_path,
+                lock_fd, observation_only=True,
+            )
 
     def attest_candidate(*, selected: Any, inventory: Any) -> Any:
         artifact = module.prepared_registry_artifact(
@@ -3986,6 +4049,14 @@ def run_component_release(
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     value = json.loads(raw)
     if isinstance(value, dict) and value.get("schema_version") == 6:
+        if value.get("operation") == "VERIFY_ACTIVE_COMPONENT_REGISTRY":
+            _need(registry_evidence is None and compatibility_check is None
+                  and observer_admission is None, "REGISTRY_ACTIVE_AUDIT_CALLBACK_SCOPE")
+            return _verify_active_registry(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root,
+                backup_root=backup_root, lock_path=lock_path,
+            )
         if lock_path == _SHARED_RELEASE_LOCK and not os.path.lexists(lock_path):
             # The source-verified permanent controller owns this one
             # transient lock path. All existing actuator flock gates remain.

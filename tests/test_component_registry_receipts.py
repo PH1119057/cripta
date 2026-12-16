@@ -348,6 +348,22 @@ def test_delivery_activation_and_scoped_fence(delivery):
     assert store.pending() is None
 
 
+def test_selected_delivery_readback_rejects_drift_and_mode(delivery):
+    store, runtime = delivery
+    old, receipts, _ = graph("g1")
+    activate(store, old, receipts)
+    store.verify_selected_delivery(old)
+    path = runtime.root / runtime._name("consumer")
+    raw = path.read_bytes()
+    path.chmod(0o640)
+    with pytest.raises(ReceiptBlocked, match="FILE_OWNER_MODE"):
+        store.verify_selected_delivery(old)
+    path.write_bytes(raw + b" ")
+    path.chmod(0o440)
+    with pytest.raises(ReceiptBlocked, match="SELECTED_DELIVERY_DRIFT"):
+        store.verify_selected_delivery(old)
+
+
 def test_delivery_rollback_and_db_divergence(delivery):
     store, runtime = delivery
     old, receipts, releases = graph('g1')

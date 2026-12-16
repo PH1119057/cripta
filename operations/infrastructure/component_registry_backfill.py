@@ -3489,6 +3489,30 @@ def initial_readback(index: bytes, inventory: tuple[PhysicalMember, ...],
     return result, pids
 
 
+def selected_readback(
+    index: bytes, inventory: tuple[PhysicalMember, ...], receipts: Any,
+) -> tuple[bytes, dict[str, tuple[int, ...]]]:
+    """Allow only the transitional lineage already sealed in this exact graph.
+
+    An observation of a new invocation is not acceptance. Existing restrictions
+    stay sealed; a successor with no admission cannot inherit the old one.
+    """
+    from component_registry_receipts import parse
+
+    _require_admissible_inventory(inventory, allow_transitional=True)
+    need(all(member.selection_kind != "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
+             for member in inventory), "SELECTED_BEHAVIOR_PENDING")
+    result = initial_readback(index, inventory, receipts)
+    selected = parse(index)
+    for member in inventory:
+        observed = _transitional_admission(member)
+        if observed is not None:
+            body = receipts._pending_member(selected, member.component, asdict(member.release()))
+            need(_canonical(body.get("admission")) == _canonical(observed),
+                 "SELECTED_ADMISSION_DRIFT")
+    return result
+
+
 def transition_readback(
     prior: bytes, candidate: bytes, inventory: tuple[PhysicalMember, ...], receipts: Any,
 ) -> tuple[bytes, dict[str, tuple[int, ...]]]:
@@ -3501,7 +3525,7 @@ def transition_readback(
                     if {component: member["release"]
                         for component, member in parse(index)["members"].items()} == observed)
     need(len(matches) == 1, "TRANSITION_PHYSICAL_SELECTION")
-    return initial_readback(matches[0], inventory, receipts)
+    return selected_readback(matches[0], inventory, receipts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3872,7 +3896,7 @@ def build_transition_evidence(
         selected = adapter._writer.selected_plan()
         prior = selected.index
         inventory = collect()
-        index, pids = initial_readback(prior, inventory, store)
+        index, pids = selected_readback(prior, inventory, store)
         adapter._loaded(index, pids)
         need(attest_candidate is not None, "TRANSITION_CONTRACT_ATTESTATION_REQUIRED")
         assert attest_candidate is not None

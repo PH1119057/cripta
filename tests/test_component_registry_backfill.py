@@ -791,6 +791,55 @@ def test_transition_readback_selects_physical_not_active_pointer(tmp_path):
         backfill.transition_readback(old.index, old.index, (prior_member,), store)
 
 
+@pytest.mark.parametrize(("component", "kind"), [
+    ("ENTRY_OBSERVER", "OBSERVER_INVOCATION_OBSERVED"),
+    ("RUNTIME_RECOVERY_SUPERVISOR", "RECOVERY_INVOCATION_OBSERVED"),
+    ("EXIT", "EXIT_SUCCESSOR_TRANSITIONAL"),
+])
+def test_selected_readback_requires_exact_sealed_admission(tmp_path, component, kind):
+    import os
+    from dataclasses import replace
+
+    from component_registry_receipts import ReceiptDirectory
+    from component_registry_writer import build_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+
+    prior = replace(member(component), selection_kind=kind, selection_journal_sha256="f"*64)
+    candidate = member(component, pid=101, digest="e"*64)
+    store = ReceiptDirectory(tmp_path, owner_uid=os.geteuid())
+
+    def stage(generation, physical, admission=None):
+        release = physical.release()
+        plan = build_plan(
+            generation_id=generation, previous_generation=None,
+            selected=(ActiveSelection(generation, release, generation, release),),
+            provided=(), required=(), installed_at={component: physical.accepted_at},
+            admission=admission,
+        )
+        store.stage(plan.index, dict(plan.receipts))
+        return plan.index
+
+    old = stage("old", prior, {component: backfill._transitional_admission(prior)})
+    full = stage("full", prior)
+    new = stage("new", candidate)
+    assert backfill.selected_readback(old, (prior,), store)[0] == old
+    with pytest.raises(backfill.BackfillBlocked, match="SELECTED_ADMISSION_DRIFT"):
+        backfill.selected_readback(full, (prior,), store)
+    assert backfill.transition_readback(old, new, (candidate,), store)[0] == new
+    new_observed = replace(candidate, selection_kind=kind, selection_journal_sha256="f"*64)
+    with pytest.raises(backfill.BackfillBlocked, match="SELECTED_ADMISSION_DRIFT"):
+        backfill.transition_readback(old, new, (new_observed,), store)
+    # Physical identity alone cannot promote a transition or pending behavior.
+    if component in ("EXIT", "RUNTIME_RECOVERY_SUPERVISOR"):
+        pending = replace(prior, selection_kind=(
+            "EXIT_SUCCESSOR_OBSERVED_PENDING" if component == "EXIT"
+            else "SUCCESSOR_SELECTED_BEHAVIOR_PENDING"
+        ))
+        with pytest.raises(backfill.BackfillBlocked, match="BEHAVIOR_PENDING|OBSERVATION_ONLY"):
+            backfill.selected_readback(old, (pending,), store)
+
+
 def test_running_observer_history_chooses_exact_live_invocation(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
