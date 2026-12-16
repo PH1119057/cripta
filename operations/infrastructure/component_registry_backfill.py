@@ -3088,7 +3088,10 @@ def _special_successor_artifact(
         prior_pid=prepared["prior_pid"], prior_pids=prior_pids,
     )
     _verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
-    need(identities == selected.terminal["registry_processes"], "SPECIAL_SUCCESSOR_PROCESS_DRIFT")
+    need(_special_successor_process_identities_match(
+             identities, selected.terminal["registry_processes"],
+             observation_only=observation_only),
+         "SPECIAL_SUCCESSOR_PROCESS_DRIFT")
     processes = []
     for u in units:
         sub = component == "PRIVATE_RUNTIME" and "@" in u
@@ -3108,6 +3111,14 @@ def _special_successor_artifact(
                           selected.accepted_at, selected.key, tuple(processes),
                           "SPECIAL_SUCCESSOR_ROLLBACK" if selected.rollback else "SPECIAL_SUCCESSOR_ACCEPTED",
                           selected.journal_digest)
+
+
+def _special_successor_process_identities_match(
+    current: Mapping[str, Mapping[str, Any]],
+    historical: Mapping[str, Mapping[str, Any]], *, observation_only: bool,
+) -> bool:
+    """Keep strict PID identity for mutation paths, but allow reboot drift on readback."""
+    return observation_only or current == historical
 
 
 def collect_inventory(

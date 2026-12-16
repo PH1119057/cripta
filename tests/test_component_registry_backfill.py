@@ -1126,6 +1126,14 @@ def test_special_successor_observation_reuses_terminal_artifact_after_reboot(tmp
         stage, tmp_path, expected, before, "e" * 40, lambda *_a: b"",
         observation_only=True,
     ) == {"GATEWAY": selected}
+    assert not backfill._special_successor_process_identities_match(
+        {"gateway.service": {"pid": 200}}, terminal["registry_processes"],
+        observation_only=False,
+    )
+    assert backfill._special_successor_process_identities_match(
+        {"gateway.service": {"pid": 200}}, terminal["registry_processes"],
+        observation_only=True,
+    )
 
 def test_exit_successor_early_journal_and_checkpoint(tmp_path, monkeypatch):
     from unittest.mock import Mock
