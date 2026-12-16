@@ -1541,7 +1541,9 @@ def test_shadow_collector_combines_all_fixed_groups_without_writer(monkeypatch):
                           "legacy_ready": True, "directed_ready": True}
                          for c, lane in sorted(health.entry_health_lanes()))
     equality = tuple({"consumer": c, "strategy_id": strategy,
-                      "legacy_state": "BLOCKED_INPUT_CONTRACT"}
+                      "legacy_state": "BLOCKED_INPUT_CONTRACT",
+                      "directed_state": "COMPATIBLE", "directed_reason": None,
+                      "legacy_reason": "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT"}
                      for c, strategy in (("ENTRY_MAIN", db.r06.MAIN_ID),
                                          ("ENTRY_SUB", db.r06.SUB_ID),
                                          ("GATEWAY", db.r06.MAIN_ID),
@@ -2834,98 +2836,97 @@ def test_initial_registry_request_is_the_current_reviewed_selector():
 
 
 
-def test_initial_registry_base_attestation_is_fresh_and_partial(monkeypatch):
-    from types import ModuleType, SimpleNamespace
+@pytest.mark.parametrize("defect", ("none", "r06", "health", "baseline", "market", "duplicate"))
+def test_initial_registry_base_attestation_uses_producer_schema(monkeypatch, defect):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
 
-    backfill = importlib.import_module("component_registry_backfill")
+    import component_registry_account_health_collector as db
+    import component_registry_backfill as backfill
+    import component_registry_health_shadow as health
+    import component_registry_market_collector as market
+    import component_registry_r06_shadow as r06
+
+    from bybit_workbench import p90_component_contracts as catalogue
+    from bybit_workbench import p90_r06_directed_input
+
+    # Invoke the actual producer of the R06 evidence schema, not an invented
+    # row with legacy_ready/directed_ready or a synthetic lane field.
+    connection = Mock()
+    connection.execute.side_effect = lambda sql: SimpleNamespace(
+        fetchone=lambda: ("repeatable read",) if "isolation" in sql else ("on",),
+    )
+    point = ("a" * 32, 1, 2, 3)
+    monkeypatch.setattr(p90_r06_directed_input, "read_directed_checkpoint",
+                        lambda *_args, **_kwargs: point)
+
+    def blocked(*_args, **_kwargs):
+        raise RuntimeError("R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT")
+
+    equality = tuple(r06.compare_r06_checkpoint(
+        connection, bundle=SimpleNamespace(card=SimpleNamespace(strategy_id=strategy)),
+        loaded_release_commit="a" * 40,
+        directed=SimpleNamespace(consumer=SimpleNamespace(component_id=consumer)),
+        legacy_reader=blocked, legacy_blocked=RuntimeError, gateway=consumer == "GATEWAY",
+    ) for consumer, strategy in (("ENTRY_MAIN", r06.MAIN_ID), ("ENTRY_SUB", r06.SUB_ID),
+                                ("GATEWAY", r06.MAIN_ID), ("GATEWAY", r06.SUB_ID)))
+    account = tuple({"consumer": c, "lane": lane, "legacy_state": "COMPATIBLE"}
+                    for c, lane in sorted(db.account.account_lanes()))
+    entry_health = tuple({"consumer": c, "lane": lane, "legacy_ready": True,
+                          "directed_ready": True}
+                         for c, lane in sorted(health.entry_health_lanes()))
+    baseline = tuple({"consumer": c, "lane": lane, "legacy_baseline_result": "NOT_CURRENT",
+                      "directed_baseline_result": "NOT_CURRENT"}
+                     for c, lane in sorted(r06.baseline_lanes()))
+    market_rows = tuple({"consumer": c, "lane": lane} for c, lane in sorted(market._LANES))
+    expected_error = {
+        "r06": "REGISTRY_BASE_R06_EQUALITY", "health": "REGISTRY_BASE_ENTRY_HEALTH",
+        "baseline": "REGISTRY_BASE_BASELINE_PARITY", "market": "REGISTRY_BASE_COVERAGE",
+        "duplicate": "REGISTRY_BASE_LEGACY_SCOPE",
+    }
+    if defect == "r06":
+        equality[0]["directed_state"] = "BLOCKED_INPUT_CONTRACT"
+    elif defect == "health":
+        entry_health[0]["directed_ready"] = False
+    elif defect == "baseline":
+        baseline[0]["directed_baseline_result"] = "READY"
+    elif defect == "market":
+        market_rows = market_rows[:-1]
+    elif defect == "duplicate":
+        account = (*account, account[0])
+
     monkeypatch.setattr(backfill, "inventory_digest", lambda _inventory: "a" * 64)
-
-    account = tuple(
-        {"consumer": f"ACCOUNT_{i}", "lane": f"account-{i}", "legacy_state": "COMPATIBLE"}
-        for i in range(7)
-    )
-    entry_health = (
-        {"consumer": "ENTRY_MAIN", "lane": "entry-health", "legacy_state": "COMPATIBLE"},
-        {"consumer": "ENTRY_SUB", "lane": "entry-health", "legacy_state": "COMPATIBLE"},
-    )
-    equality = (
-        {"consumer": "ENTRY_MAIN", "lane": "r06", "legacy_state": "COMPATIBLE",
-         "legacy_ready": True, "directed_ready": True},
-        {"consumer": "ENTRY_SUB", "lane": "r06", "legacy_state": "COMPATIBLE",
-         "legacy_ready": True, "directed_ready": True},
-        {"consumer": "GATEWAY", "lane": "r06", "legacy_state": "COMPATIBLE",
-         "legacy_ready": True, "directed_ready": True},
-        {"consumer": "GATEWAY", "lane": "r06", "legacy_state": "COMPATIBLE",
-         "legacy_ready": True, "directed_ready": True},
-    )
-    baseline = ({
-        "consumer": "ENTRY_MAIN", "lane": "baseline",
-        "legacy_state": "COMPATIBLE", "legacy_baseline_result": "PASS",
-        "directed_baseline_result": "PASS",
-    },)
-    market = tuple(
-        {"consumer": f"MARKET_{i}", "lane": f"market-{i}", "legacy_state": "COMPATIBLE"}
-        for i in range(4)
-    )
-    base_lanes = {
-        (row["consumer"], row["lane"])
-        for rows in (account, entry_health, equality[:3], baseline, market)
-        for row in rows
-    }
-    extended_lanes = {
-        ("LIFECYCLE_SUPERVISOR", "observer-status"),
-        ("LIFECYCLE_SUPERVISOR", "exit-status"),
-        ("GATEWAY", "exit-status"),
-        ("ENTRY_OBSERVER", "private-proof"),
-        ("GATEWAY", "private-proof"),
-        ("PRIVATE_RUNTIME", "entry-main-command"),
-        ("PRIVATE_RUNTIME", "entry-sub-command"),
-        ("PRIVATE_RUNTIME", "exit-command"),
-        ("EXIT", "private-position"),
-        ("EXIT", "postfill-source"),
-        ("EXIT", "native-mfe-closed5m"),
-    }
-    lanes = base_lanes | extended_lanes
-    assert len(base_lanes) == 17 and len(lanes) == 28
-
-    account_module = ModuleType("component_registry_account_health_collector")
-    def collect_account_health(**kwargs):
-        assert kwargs["plan"] is plan
-        return account, entry_health, equality, baseline
-    account_module.collect_account_health = collect_account_health
-    market_module = ModuleType("component_registry_market_collector")
-    def collect_market_shadow(**kwargs):
-        assert kwargs["plan"] is plan
-        return market
-    market_module.collect_market_shadow = collect_market_shadow
-    monkeypatch.setitem(sys.modules, account_module.__name__, account_module)
-    monkeypatch.setitem(sys.modules, market_module.__name__, market_module)
-
+    monkeypatch.setattr(db, "collect_account_health",
+                        Mock(return_value=(account, entry_health, equality, baseline)))
+    monkeypatch.setattr(market, "collect_market_shadow", Mock(return_value=market_rows))
+    lanes = catalogue.declared_lane_scope()
     required = tuple(f"required-{i}" for i in range(28))
-    catalogue = SimpleNamespace(
+    cat = SimpleNamespace(
         declared_provisions=lambda _release: ("provided-1",),
         declared_requirements=lambda _release: required,
         declared_lane_scope=lambda: lanes,
         require_declared_graph=lambda *_args: None,
     )
-    stage = SimpleNamespace(_COMPONENTS=())
-    inventory = (SimpleNamespace(release=lambda: "release-1"),)
-    plan = SimpleNamespace(generation_id="initial-865-20261214")
-    checks = []
-    evidence = host._collect_registry_initial_attestation(
-        inventory=inventory, plan=plan, reviewed_main="a" * 40,
-        git_bytes=lambda *_: b"", source_check=lambda: checks.append("source"),
-        stage=stage, backfill=backfill, catalogue=catalogue,
+    kwargs = dict(
+        inventory=(SimpleNamespace(release=lambda: "release-1"),),
+        plan=SimpleNamespace(generation_id="initial-865-20261214"), reviewed_main="a" * 40,
+        git_bytes=Mock(), source_check=Mock(), stage=SimpleNamespace(_COMPONENTS=()),
+        backfill=backfill, catalogue=cat,
     )
+    if defect != "none":
+        with pytest.raises(RuntimeError, match=expected_error[defect]):
+            host._collect_registry_initial_attestation(**kwargs)
+        return
+
+    evidence = host._collect_registry_initial_attestation(**kwargs)
     assert evidence.inventory_sha256 == "a" * 64
-    assert evidence.reviewed_lanes == lanes
-    assert len(evidence.legacy) == 17
-    assert len(evidence.health_shadow) == 2
-    assert evidence.private_proof_shadow == ()
-    assert evidence.remaining_endpoint_shadow == ()
-    assert len(checks) >= 2
-
-
+    assert evidence.reviewed_lanes == lanes and len(evidence.legacy) == 16
+    assert len(evidence.health_shadow) == 4 and len(evidence.baseline_shadow) == 2
+    assert evidence.r06_equality == equality
+    assert all(evidence.legacy[c, "r06-checkpoint"] == "BLOCKED_INPUT_CONTRACT"
+               for c in ("ENTRY_MAIN", "ENTRY_SUB", "GATEWAY"))
+    assert evidence.private_proof_shadow == () and evidence.remaining_endpoint_shadow == ()
+    assert kwargs["source_check"].call_count >= 2
 
 
 def test_initial_registry_activation_uses_exact_pinned_runtime_roots(monkeypatch, tmp_path):

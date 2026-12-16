@@ -1668,14 +1668,10 @@ def _collect_registry_shadow_evidence(
     database writes or service actuator. Legacy verdicts are derived from
     actual verified observations; compatibility is not financial readiness.
     """
-    from bybit_workbench.component_compatibility_registry import ActiveSelection
-    from component_registry_account_health_collector import collect_account_health
     from component_registry_health_shadow import collect_owner_health
-    from component_registry_market_collector import collect_market_shadow
     from component_registry_private_proof_collector import collect_private_proof
     from component_registry_remaining_live import collect_remaining_live
     from component_registry_remaining_sources import collect_remaining_replay
-    from component_registry_writer import build_plan
 
     before = backfill.inventory_digest(inventory)
     generation = "shadow-" + before
@@ -1685,12 +1681,8 @@ def _collect_registry_shadow_evidence(
     lanes = catalogue.declared_lane_scope()
     _need(len(lanes) == len(required) == 28, "REGISTRY_SHADOW_SCOPE")
     catalogue.require_declared_graph(releases, provided, required, lanes)
-    plan = build_plan(
-        generation_id=generation, previous_generation=None,
-        selected=tuple(ActiveSelection(generation, release, generation, release)
-                       for release in releases),
-        provided=provided, required=required,
-        installed_at={member.component: member.accepted_at for member in inventory},
+    plan = backfill._initial_graph_plan(
+        generation_id=generation, inventory=inventory, provided=provided, required=required,
     )
     args = dict(components=stage._COMPONENTS, reviewed_main=reviewed_main,
                 git_bytes=git_bytes, source_check=source_check, inventory=inventory, plan=plan)
@@ -1700,44 +1692,11 @@ def _collect_registry_shadow_evidence(
     replay = collect_remaining_replay(**args)
     remaining = collect_remaining_live(**args, replay=replay)
     private = collect_private_proof(**args, observed_at=datetime.now(UTC))
-    account, entry_health, equality, baseline = collect_account_health(**args)
-    market = collect_market_shadow(**args)
-    owner = collect_owner_health(**args)
-
-    legacy: dict[tuple[str, str], str] = {}
-
-    def add(key: tuple[str, str], state: str) -> None:
-        _need(key in lanes and key not in legacy and state in (
-            "COMPATIBLE", "DEGRADED", "BLOCKED_INPUT_CONTRACT",
-        ), "REGISTRY_SHADOW_LEGACY_SCOPE")
-        legacy[key] = state
-
-    for row in account:
-        add((row["consumer"], row["lane"]), row["legacy_state"])
-    for row in entry_health:
-        _need(row["legacy_ready"] is True and row["directed_ready"] is True,
-              "REGISTRY_SHADOW_ENTRY_HEALTH")
-        add((row["consumer"], row["lane"]), "COMPATIBLE")
-    # Gateway has two Strategy samples for its single directed R06 lane.
-    for consumer in ("ENTRY_MAIN", "ENTRY_SUB", "GATEWAY"):
-        values = [row["legacy_state"] for row in equality if row["consumer"] == consumer]
-        _need(len(values) == (2 if consumer == "GATEWAY" else 1)
-              and len(set(values)) == 1, "REGISTRY_SHADOW_R06_SCOPE")
-        add((consumer, "r06-checkpoint"), values[0])
-    for row in baseline:
-        _need(row["legacy_baseline_result"] == row["directed_baseline_result"],
-              "REGISTRY_SHADOW_BASELINE_PARITY")
-        add((row["consumer"], row["lane"]), "COMPATIBLE")
-    for row in market:
-        # The market collector has already independently verified all four
-        # lanes, including actual positive input and typed refusals.
-        add((row["consumer"], row["lane"]), row.get("legacy_state", "COMPATIBLE"))
-    evidence = backfill.InitialContractEvidence(
-        inventory_sha256=before, provided=provided, required=required,
-        reviewed_lanes=lanes, legacy=legacy, r06_equality=equality,
-        market_shadow=market, health_shadow=entry_health,
-        account_shadow=account, baseline_shadow=baseline,
+    evidence = _collect_registry_initial_attestation(
+        inventory=inventory, plan=plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+        source_check=source_check, stage=stage, backfill=backfill, catalogue=catalogue,
     )
+    owner = collect_owner_health(**args)
     evidence = backfill.bind_initial_collected_evidence(
         evidence, owner_health=owner, private_proof=private, remaining=remaining,
     )
@@ -2928,12 +2887,10 @@ def _activate_initial_registry(
         # Build the exact reviewed graph before collecting any proof. The
         # fixed collectors below are controller-owned; request bytes cannot
         # supply a green lane, private proof, or remaining-endpoint result.
-        from bybit_workbench.component_compatibility_registry import ActiveSelection
         from component_registry_health_shadow import collect_owner_health
         from component_registry_private_proof_collector import collect_private_proof
         from component_registry_remaining_live import collect_remaining_live
         from component_registry_remaining_sources import collect_remaining_replay
-        from component_registry_writer import build_plan
 
         releases = tuple(member.release() for member in inventory)
         provided = tuple(item for release in releases for item in module.declared_provisions(release))
@@ -2941,12 +2898,8 @@ def _activate_initial_registry(
         lanes = module.declared_lane_scope()
         _need(len(lanes) == len(required) == 28, "REGISTRY_INITIAL_GRAPH_SCOPE")
         module.require_declared_graph(releases, provided, required, lanes)
-        plan = build_plan(
-            generation_id=generation_id, previous_generation=None,
-            selected=tuple(ActiveSelection(generation_id, release, generation_id, release)
-                           for release in releases),
-            provided=provided, required=required,
-            installed_at={member.component: member.accepted_at for member in inventory},
+        plan = backfill._initial_graph_plan(
+            generation_id=generation_id, inventory=inventory, provided=provided, required=required,
         )
         remaining = collect_remaining_replay(
             components=stage._COMPONENTS, reviewed_main=reviewed_main, git_bytes=git_bytes,
@@ -3008,9 +2961,10 @@ def _collect_registry_initial_attestation(
     *, inventory: Any, plan: Any, reviewed_main: str, git_bytes: Callable[..., bytes],
     source_check: Callable[[], None], stage: Any, backfill: Any, catalogue: Any,
 ) -> Any:
-    """Collect only the fresh non-private base evidence for initial registration."""
+    """Collect the same 16 base lanes for shadow and initial registration."""
     from component_registry_account_health_collector import collect_account_health
     from component_registry_market_collector import collect_market_shadow
+    from component_registry_r06_shadow import MAIN_ID, SUB_ID
 
     before = backfill.inventory_digest(inventory)
     releases = tuple(member.release() for member in inventory)
@@ -3029,31 +2983,44 @@ def _collect_registry_initial_attestation(
     market = collect_market_shadow(**args)
     legacy: dict[tuple[str, str], str] = {}
 
-    def add(rows: Any) -> None:
-        for row in rows:
-            key = (row["consumer"], row["lane"])
-            state = row.get("legacy_state")
-            if state is not None:
-                _need(state in ("COMPATIBLE", "DEGRADED", "BLOCKED_INPUT_CONTRACT"),
-                      "REGISTRY_LEGACY_STATE")
-                if key in legacy:
-                    _need(legacy[key] == state, "REGISTRY_LEGACY_CONFLICT")
-                legacy[key] = state
+    def add(key: tuple[str, str], state: str) -> None:
+        _need(key in lanes and key not in legacy and state in (
+            "COMPATIBLE", "DEGRADED", "BLOCKED_INPUT_CONTRACT",
+        ), "REGISTRY_BASE_LEGACY_SCOPE")
+        legacy[key] = state
 
-    add(account)
-    add(entry_health)
+    for row in account:
+        add((row["consumer"], row["lane"]), row["legacy_state"])
+    for row in entry_health:
+        _need(row.get("legacy_ready") is True and row.get("directed_ready") is True,
+              "REGISTRY_BASE_ENTRY_HEALTH")
+        add((row["consumer"], row["lane"]), "COMPATIBLE")
+    # The actual R06 producer reports a reviewed legacy false negative,
+    # not two positive boolean verdicts or a lane field. Gateway has two
+    # Strategy samples for its single directed checkpoint lane.
+    expected = {
+        ("ENTRY_MAIN", MAIN_ID), ("ENTRY_SUB", SUB_ID),
+        ("GATEWAY", MAIN_ID), ("GATEWAY", SUB_ID),
+    }
+    _need(len(equality) == len(expected)
+          and {(row.get("consumer"), row.get("strategy_id")) for row in equality} == expected
+          and all(row.get("legacy_state") == "BLOCKED_INPUT_CONTRACT"
+                  and row.get("directed_state") == "COMPATIBLE"
+                  and row.get("legacy_reason") == "R06_FINANCIAL_SOURCE_CHECKPOINT_IDENTITY_DRIFT"
+                  and row.get("directed_reason") is None for row in equality),
+          "REGISTRY_BASE_R06_EQUALITY")
     for consumer in ("ENTRY_MAIN", "ENTRY_SUB", "GATEWAY"):
-        values = [row for row in equality if row["consumer"] == consumer]
-        _need(len(values) == (2 if consumer == "GATEWAY" else 1), "REGISTRY_R06_EQUALITY")
-        _need(all(row["legacy_ready"] is True and row["directed_ready"] is True
-                  for row in values), "REGISTRY_R06_EQUALITY")
-        _need(len({row["legacy_state"] for row in values}) == 1, "REGISTRY_R06_EQUALITY")
-        add((values[0],))
+        add((consumer, "r06-checkpoint"), "BLOCKED_INPUT_CONTRACT")
     for row in baseline:
-        _need(row["legacy_baseline_result"] == row["directed_baseline_result"],
-              "REGISTRY_BASELINE_EQUALITY")
-        add((row,))
-    add(market)
+        _need("legacy_baseline_result" in row and "directed_baseline_result" in row
+              and row["legacy_baseline_result"] == row["directed_baseline_result"],
+              "REGISTRY_BASE_BASELINE_PARITY")
+        add((row["consumer"], row["lane"]), "COMPATIBLE")
+    for row in market:
+        # Collector independently verifies the exact four lanes and their
+        # positive input / typed refusal parity. No synthetic endpoint proof.
+        add((row["consumer"], row["lane"]), row.get("legacy_state", "COMPATIBLE"))
+    _need(len(legacy) == 16, "REGISTRY_BASE_COVERAGE")
     evidence = backfill.InitialContractEvidence(
         inventory_sha256=before, provided=provided, required=required,
         reviewed_lanes=lanes, legacy=legacy, r06_equality=equality,
