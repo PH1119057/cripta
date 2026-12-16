@@ -3245,7 +3245,7 @@ def _collect_current_lineage(
     writer_fields = dict(line.split("=", 1) for line in _ctl(
         "show", recovery_unit, "-p", "User", "-p", "Group", "-p", "ProtectSystem",
         "-p", "ReadWritePaths",
-    ).splitlines() if "=" in line))
+    ).splitlines() if "=" in line)
     journal_raw = stage._successor_writer_state(
         writer_fields, journal=stage._RECOVERY_JOURNAL,
         uid=pwd.getpwnam("cripta").pw_uid, gid=grp.getgrnam("cripta").gr_gid,
