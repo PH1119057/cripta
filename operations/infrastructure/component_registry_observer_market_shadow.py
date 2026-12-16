@@ -38,6 +38,20 @@ _SOURCE_BLOBS = {
     _SCOPE: "2ba83f1abe1ae01941490f3015971c687e750e23",
 }
 
+# The historical initial-generation shadow remains verifiable. The second
+# exact worker blob changes only the bounded stale-source dispatch recovery;
+# it is not a runtime release allowlist or substitute for reviewed Git bytes.
+_STALE_SOURCE_RECOVERY_WORKER_BLOB = "ebbe0dcf27ccb6e949db6f981825c93efafb177d"
+
+
+def source_blobs_match(blobs: Mapping[str, str]) -> bool:
+    return (
+        set(blobs) == set(_SOURCE_BLOBS)
+        and all(blobs[path] == value for path, value in _SOURCE_BLOBS.items()
+                if path != _WORKER)
+        and blobs[_WORKER] in (_SOURCE_BLOBS[_WORKER], _STALE_SOURCE_RECOVERY_WORKER_BLOB)
+    )
+
 
 class ObserverMarketShadowBlocked(RuntimeError):
     pass
@@ -94,7 +108,11 @@ def _verify_pin(
     return epoch, publication
 
 
-def _identity(consumer: ComponentRelease, provider: ComponentRelease, receipt: bytes) -> dict:
+def _identity(
+    consumer: ComponentRelease, provider: ComponentRelease, receipt: bytes,
+    *, source_blobs: Mapping[str, str],
+) -> dict:
+    _need(source_blobs_match(source_blobs), "SOURCE_IDENTITY")
     _need(consumer.component_id == LANE[0] and provider.component_id == "MARKET_SOURCE",
           "SCOPE")
     body = json.loads(receipt)
@@ -110,7 +128,7 @@ def _identity(consumer: ComponentRelease, provider: ComponentRelease, receipt: b
         "generation_id": decision.generation_id,
         "receipt_sha256": hashlib.sha256(receipt).hexdigest(),
         "consumer_release": asdict(consumer), "provider_release": asdict(provider),
-        "source_blobs": dict(_SOURCE_BLOBS),
+        "source_blobs": dict(source_blobs),
         "legacy_state": "COMPATIBLE", "directed_state": "COMPATIBLE",
         "evidence_kind": OBSERVER_MARKET_KIND, "trading_effect": "NONE",
         "activation_authority": False, "history_verified": False,
@@ -138,12 +156,12 @@ def attest_observer_market_input(
     from bybit_workbench.universal_entry import p90l90_scoped_native_source as source
     from operations.monitoring import r06_entry_publication_shadow_probe as scope
 
-    identity = _identity(consumer, provider, receipt)
     _need(observed_at.utcoffset() == timedelta(0), "CLOCK")
     _need(set(installed_sources) == set(reviewed_sources) == set(_SOURCE_BLOBS)
           and all(installed_sources[p] == reviewed_sources[p]
-                  and _blob(installed_sources[p]) == expected
-                  for p, expected in _SOURCE_BLOBS.items()), "SOURCE_IDENTITY")
+                  for p in _SOURCE_BLOBS), "SOURCE_IDENTITY")
+    source_blobs = {path: _blob(data) for path, data in installed_sources.items()}
+    identity = _identity(consumer, provider, receipt, source_blobs=source_blobs)
     for path, module in ((_READER, reader), (_COMPAT, source), (_SCOPE, scope)):
         _need(module.__file__ is not None
               and Path(module.__file__).read_bytes() == installed_sources[path], "LOADED_READER")
@@ -206,7 +224,10 @@ def verify_observer_market_shadow(
     consumer = ComponentRelease(**members[LANE[0]]["release"])
     provider = ComponentRelease(**members["MARKET_SOURCE"]["release"])
     raw = dict(plan.receipts)[LANE[0]]
-    expected = _identity(consumer, provider, raw)
+    source_blobs = row.get("source_blobs")
+    _need(isinstance(source_blobs, Mapping), "SOURCE_IDENTITY")
+    assert isinstance(source_blobs, Mapping)
+    expected = _identity(consumer, provider, raw, source_blobs=source_blobs)
     _need(expected["generation_id"] == plan.generation_id
           and expected["receipt_sha256"] == members[LANE[0]]["receipt_digest"]
           and all(row.get(key) == value for key, value in expected.items())

@@ -169,6 +169,14 @@ class DispatchPinExpired(R06PublishedEntryBlocked):
         self.evidence = evidence
 
 
+class DispatchSourceStale(R06PublishedEntryBlocked):
+    """A valid locked source exceeded its existing dispatch freshness bound."""
+
+    def __init__(self, evidence: dict[str, object]):
+        super().__init__("R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT")
+        self.evidence = evidence
+
+
 def _require_current_dispatch_pin(
     pin: EntryPublicationPin, *, source: NativeSourceEvidence, at: datetime,
 ) -> None:
@@ -587,10 +595,28 @@ def _locked_dispatch_at(
             or clock[0].utcoffset() != timedelta(0) or clock[0] < at):
         raise R06PublishedEntryBlocked("R06_DISPATCH_SOURCE_CLOCK_INVALID")
     observed = clock[0]
-    if (not isinstance(row[3], _DATETIME_TYPE) or row[3].utcoffset() is None
-            or not timedelta(seconds=-2)
-                <= observed - row[3].astimezone(UTC) <= timedelta(seconds=30)):
+    if not isinstance(row[3], _DATETIME_TYPE) or row[3].utcoffset() is None:
         raise R06PublishedEntryBlocked("R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT")
+    accepted_at = row[3].astimezone(UTC)
+    source_age = observed - accepted_at
+    if source_age < timedelta(seconds=-2):
+        raise R06PublishedEntryBlocked("R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT")
+    if source_age > timedelta(seconds=30):
+        # A structurally valid, locked source can age between readiness and
+        # dispatch. Do not admit this pin, advance either cursor or extend TTL.
+        # The existing bounded dispatch recovery must re-read a newer pin.
+        raise DispatchSourceStale({
+            "publication_id": pin.publication_id,
+            "source_session_id": pin.source_session_id,
+            "producer_release_commit": pin.producer_release_commit,
+            "as_of_second": pin.as_of_second.isoformat(),
+            "observed_at": observed.isoformat(),
+            "last_accepted_at": accepted_at.isoformat(),
+            "age_seconds": (observed - pin.as_of_second).total_seconds(),
+            "source_age_seconds": source_age.total_seconds(),
+            "max_source_age_seconds": 30,
+            "source_lock_and_clock_ms": round((time.monotonic()-source_lock_started)*1000, 3),
+        })
     try:
         _require_current_dispatch_pin(pin, source=source, at=observed)
     except DispatchPinExpired:
@@ -1443,7 +1469,7 @@ def _run_pg_only_cycle(
                     **({"publication_wait_deadline": publication_wait_deadline}
                        if publication_wait_deadline is not None else {}),
                 )
-            except DispatchPinExpired as exc:
+            except (DispatchPinExpired, DispatchSourceStale) as exc:
                 _require_publication_wait_budget(publication_wait_deadline)
                 # The outer writer.transaction() has rolled back both
                 # strategy scopes, including source-only observations.
@@ -1453,7 +1479,8 @@ def _run_pg_only_cycle(
                 if pin_retry_started is None:
                     pin_retry_started = time.monotonic()
                 expired_pin = exc.evidence
-                print("R06_DISPATCH_PIN_EXPIRED " + json.dumps(
+                reason = str(exc)
+                print(reason + " " + json.dumps(
                     exc.evidence, sort_keys=True), flush=True)
                 print("R06_DISPATCH_TIMING " + json.dumps({
                     "publication_id": pin.publication_id,
@@ -1466,7 +1493,7 @@ def _run_pg_only_cycle(
                 write_status(
                     state="R06_PG_NO_ORDER_DEGRADED", epoch_id=accepted_epoch,
                     active_bundles=bundles, symbols=FIVE, fact_source_id=_SOURCE,
-                    reason="R06_DISPATCH_PIN_EXPIRED",
+                    reason=reason,
                     sensor_status={
                         "native_pg_delivery_scope":"R06_NO_ORDER_ENTRY_DECISION_ONLY",
                         "financial_ready":False, "expired_pin":exc.evidence,

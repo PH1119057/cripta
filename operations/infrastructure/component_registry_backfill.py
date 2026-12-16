@@ -2957,7 +2957,15 @@ def special_successor_selection(
 def _special_successor_history(
     stage: Any, state_root: Path, expected: Mapping[str, tuple[str, str]],
     before: Mapping[str, dict[str, str]], reviewed_main: str, git_bytes: Callable[..., bytes],
+    *, observation_only: bool = False,
 ) -> dict[str, AcceptedSpecialSuccessor]:
+    """Select the sealed special successor for inventory reconstruction.
+
+    Observation-only readback may see a new PID after reboot.  The terminal
+    journal remains the acceptance authority; the current unit is rechecked
+    independently by ``_special_successor_artifact`` and is never promoted by
+    this selector.
+    """
     paths = _inventory_history_paths(state_root, "successor-activation-*.jsonl")
     need(len(paths) <= _MAX_JOURNALS, "SPECIAL_SUCCESSOR_HISTORY_BOUNDS")
     result = {}
@@ -2979,8 +2987,9 @@ def _special_successor_history(
         component = selected.plan["component"]
         if expected.get(component) != (last["source_commit"], last["dependency_digest"]):
             continue
-        if any(before[unit]["MainPID"] != str(row["pid"])
-               for unit, row in last["registry_processes"].items()):
+        if (not observation_only and any(
+                before[unit]["MainPID"] != str(row["pid"])
+                for unit, row in last["registry_processes"].items())):
             continue
         need(component not in result, "SPECIAL_SUCCESSOR_HISTORY_AMBIGUOUS")
         result[component] = selected
@@ -2990,7 +2999,7 @@ def _special_successor_history(
 def _special_successor_artifact(
     stage: Any, selected: AcceptedSpecialSuccessor, dependency: Path,
     state_root: Path, backup_root: Path, reviewed_main: str,
-    git_bytes: Callable[..., bytes],
+    git_bytes: Callable[..., bytes], *, observation_only: bool = False,
 ) -> PhysicalMember:
     from component_release_host import _verify_rollback_checkpoint
     from component_release_runtime import SystemdComponentBindings
@@ -3079,7 +3088,10 @@ def _special_successor_artifact(
         prior_pid=prepared["prior_pid"], prior_pids=prior_pids,
     )
     _verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
-    need(identities == selected.terminal["registry_processes"], "SPECIAL_SUCCESSOR_PROCESS_DRIFT")
+    need(_special_successor_process_identities_match(
+             identities, selected.terminal["registry_processes"],
+             observation_only=observation_only),
+         "SPECIAL_SUCCESSOR_PROCESS_DRIFT")
     processes = []
     for u in units:
         sub = component == "PRIVATE_RUNTIME" and "@" in u
@@ -3088,8 +3100,10 @@ def _special_successor_artifact(
         process = _unit_proof(u, root, dependency, root / entry,
                               ("--sub-account=" + stage._TRADING_SUB,) if sub else (),
                               paths, account=account, cohort=cohort)
-        need(process.pid == identities[u]["pid"] and process.start_ticks == identities[u]["ticks"]
-             and process.n_restarts == 0, "SPECIAL_SUCCESSOR_LOADED_DRIFT")
+        same_invocation = (process.pid == identities[u]["pid"]
+                           and process.start_ticks == identities[u]["ticks"])
+        need((same_invocation or observation_only) and process.n_restarts == 0,
+             "SPECIAL_SUCCESSOR_LOADED_DRIFT")
         processes.append(process)
     journal = state_root / ("successor-activation-" + selected.key + ".jsonl")
     need(digest(_protected_read(journal)) == selected.journal_digest, "SPECIAL_SUCCESSOR_JOURNAL_DRIFT")
@@ -3097,6 +3111,14 @@ def _special_successor_artifact(
                           selected.accepted_at, selected.key, tuple(processes),
                           "SPECIAL_SUCCESSOR_ROLLBACK" if selected.rollback else "SPECIAL_SUCCESSOR_ACCEPTED",
                           selected.journal_digest)
+
+
+def _special_successor_process_identities_match(
+    current: Mapping[str, Mapping[str, Any]],
+    historical: Mapping[str, Mapping[str, Any]], *, observation_only: bool,
+) -> bool:
+    """Keep strict PID identity for mutation paths, but allow reboot drift on readback."""
+    return observation_only or current == historical
 
 
 def collect_inventory(
@@ -3175,6 +3197,7 @@ def _collect_inventory_body(
             expected[component] = identity
     special_successors = _special_successor_history(
         stage, state_root, expected, before, reviewed_main, git_bytes,
+        observation_only=observation_only,
     )
     file_successors = _file_successor_history(
         stage, state_root, backup_root, expected, before, reviewed_main, git_bytes,
@@ -3245,6 +3268,7 @@ def _collect_inventory_body(
             member = _special_successor_artifact(
                 stage, special_successors[component], bundles[expected[component][1]],
                 state_root, backup_root, reviewed_main, git_bytes,
+                observation_only=observation_only,
             )
             need(tuple(p.unit for p in member.processes) == units
                  and (member.source_commit, member.dependency_digest) == expected[component],
@@ -3491,6 +3515,7 @@ def initial_readback(index: bytes, inventory: tuple[PhysicalMember, ...],
 
 def selected_readback(
     index: bytes, inventory: tuple[PhysicalMember, ...], receipts: Any,
+    *, observation_only: bool = False,
 ) -> tuple[bytes, dict[str, tuple[int, ...]]]:
     """Allow only the transitional lineage already sealed in this exact graph.
 
@@ -3509,17 +3534,21 @@ def selected_readback(
         if observed is not None:
             body = receipts._pending_member(selected, member.component, asdict(member.release()))
             if "lineage_proof_sha256" not in body:
-                need(_canonical(body.get("admission")) == _canonical(observed),
-                     "SELECTED_ADMISSION_DRIFT")
+                if not (observation_only and member.component == "EXIT"
+                        and body.get("admission") is None):
+                    need(_canonical(body.get("admission")) == _canonical(observed),
+                         "SELECTED_ADMISSION_DRIFT")
             else:
                 proof = receipts.read_lineage_proof(
                     body["lineage_proof_sha256"], asdict(member.release()),
                 )
-                verify_lineage_invocation(member, proof)
+                verify_lineage_invocation(member, proof, observation_only=observation_only)
     return result
 
 
-def verify_lineage_invocation(member: PhysicalMember, proof: Mapping[str, Any]) -> None:
+def verify_lineage_invocation(
+    member: PhysicalMember, proof: Mapping[str, Any], *, observation_only: bool = False,
+) -> None:
     """Never let an observed restart inherit an accepted invocation by PID alone."""
     from component_release_host import _ctl
 
@@ -3532,6 +3561,10 @@ def verify_lineage_invocation(member: PhysicalMember, proof: Mapping[str, Any]) 
         "invocation_id": _ctl("show", process.unit, "-p", "InvocationID", "--value").strip(),
     }
     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    if observation_only:
+        need(proof.get("process", {}).get("unit") == actual["unit"]
+             and actual["n_restarts"] == 0, "SELECTED_LINEAGE_INVOCATION")
+        return
     need(proof.get("process") == actual and proof.get("boot_id") == boot_id,
          "SELECTED_LINEAGE_INVOCATION")
 
@@ -3919,7 +3952,7 @@ def build_transition_evidence(
         selected = adapter._writer.selected_plan()
         prior = selected.index
         inventory = collect()
-        index, pids = selected_readback(prior, inventory, store)
+        index, pids = selected_readback(prior, inventory, store, observation_only=True)
         adapter._loaded(index, pids)
         need(attest_candidate is not None, "TRANSITION_CONTRACT_ATTESTATION_REQUIRED")
         assert attest_candidate is not None

@@ -60,6 +60,36 @@ Ubuntu production design ради unrelated Windows behavior. Default CI —
 Ubuntu/Python 3.12; Windows runner не является merge/release gate. Safety/
 financial/Exchange/identity/backup/rollback/ARM gates остаются обязательными.
 
+### CORE: обязательная дисциплина одной ветки / PR
+
+Применять DEV §50.4/§50.7/§52.8–52.11 и META §17.7 как рабочий порядок,
+а не только как декларацию:
+
+- До первой mutation — одна полная causal/scope/acceptance matrix и проверка
+  существующего WIP. Один причинный repair = одна активная scoped branch /
+  worktree / PR; все доказанные зависимые fixes до merge вносить коммитами в
+  этот же PR. Новый gate refusal сам по себе не является новой задачей.
+- Разработка: targeted + impacted regressions, комплексная изолированная
+  проверка всего доступного E2E-сценария (включая reboot/resume/rollback,
+  когда применимо). Не превращать production в цикл обнаружения по одному
+  дефекту. Обязательный автоматический CI не отключать; все required CI и
+  acceptance gates должны быть пройдены на exact final candidate.
+- Не merge/deploy промежуточный fix лишь ради получения следующего отказа.
+  Отдельный changeset/successor допустим только по основаниям DEV §50.7:
+  независимый риск, иной owner boundary или доказанная безопасная
+  последовательность merge/deploy (включая необходимую production-only
+  диагностику). До него записать конкретную причину, scope и predecessor
+  evidence в существующий task tracker. Уже merged PR не переписывать.
+- Временный CI/tool failure: классифицировать и устранить blocker по
+  каноническому rail, не обходить gates, не создавать дублирующий PR и
+  не менять unrelated код ради зелёного CI. Unrelated findings — Fix list.
+- Доводить текущий milestone до terminal acceptance по DEV §52.10;
+  CI PASS / merge / deploy / ACTIVE не равны runtime behavior acceptance.
+  При застое пересмотреть causal plan, а не повторять одинаковый цикл.
+
+Это уточнение bootstrap, не новый канон, не repository-wide lock и не
+разрешение ослаблять safety/release/financial gates.
+
 Directed component compatibility: ARCH §50.1.1 + DEV §50.6.1 + GLOSSARY §48.
 Только consumer проверяет объявленный upstream contract; provider не проверяет
 downstream versions. Release Controller — единственный writer registry.

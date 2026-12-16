@@ -824,6 +824,10 @@ def test_selected_readback_requires_exact_sealed_admission(tmp_path, component, 
     full = stage("full", prior)
     new = stage("new", candidate)
     assert backfill.selected_readback(old, (prior,), store)[0] == old
+    if component == "EXIT":
+        assert backfill.selected_readback(full, (prior,), store, observation_only=True)[0] == full
+        with pytest.raises(backfill.BackfillBlocked, match="SELECTED_ADMISSION_DRIFT"):
+            backfill.selected_readback(full, (prior,), store)
     with pytest.raises(backfill.BackfillBlocked, match="SELECTED_ADMISSION_DRIFT"):
         backfill.selected_readback(full, (prior,), store)
     assert backfill.transition_readback(old, new, (candidate,), store)[0] == new
@@ -1095,6 +1099,45 @@ def test_special_successor_terminal_proof(component, units, rollback):
             select([*rows[:-1], {**terminal, **change}])
     with pytest.raises(backfill.BackfillBlocked, match="SPECIAL_SUCCESSOR_TERMINAL"):
         select([rows[0], terminal])
+
+
+def test_special_successor_observation_reuses_terminal_artifact_after_reboot(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    key = "a" * 64
+    source, dependency = "c" * 40, "d" * 64
+    path = tmp_path / ("successor-activation-" + key + ".jsonl")
+    terminal = {
+        "phase": "COMPONENT_RUNTIME_ACCEPTED", "source_commit": source,
+        "dependency_digest": dependency,
+        "registry_processes": {"gateway.service": {"pid": 100}},
+    }
+    path.write_bytes(backfill._canonical(terminal) + b"\n")
+    selected = SimpleNamespace(plan={"component": "GATEWAY"})
+    monkeypatch.setattr(
+        backfill, "_protected_read", lambda value, *args, **kwargs: value.read_bytes(),
+    )
+    monkeypatch.setattr(backfill, "_inventory_history_paths", lambda *_: (path,))
+    monkeypatch.setattr(backfill, "special_successor_selection", lambda *_a, **_kw: selected)
+    stage = SimpleNamespace()
+    expected = {"GATEWAY": (source, dependency)}
+    before = {"gateway.service": {"MainPID": "200"}}
+
+    assert backfill._special_successor_history(
+        stage, tmp_path, expected, before, "e" * 40, lambda *_a: b"",
+    ) == {}
+    assert backfill._special_successor_history(
+        stage, tmp_path, expected, before, "e" * 40, lambda *_a: b"",
+        observation_only=True,
+    ) == {"GATEWAY": selected}
+    assert not backfill._special_successor_process_identities_match(
+        {"gateway.service": {"pid": 200}}, terminal["registry_processes"],
+        observation_only=False,
+    )
+    assert backfill._special_successor_process_identities_match(
+        {"gateway.service": {"pid": 200}}, terminal["registry_processes"],
+        observation_only=True,
+    )
 
 def test_exit_successor_early_journal_and_checkpoint(tmp_path, monkeypatch):
     from unittest.mock import Mock
@@ -2109,3 +2152,23 @@ def test_current_lineage_is_bound_to_the_exact_invocation(monkeypatch, fault):
     else:
         with pytest.raises(backfill.BackfillBlocked, match="SELECTED_LINEAGE"):
             backfill.verify_lineage_invocation(physical, proof)
+
+
+def test_current_lineage_observation_revalidates_after_reboot(monkeypatch):
+    from dataclasses import replace
+
+    import component_release_host as host
+
+    physical = replace(member("ENTRY_OBSERVER"), selection_kind="OBSERVER_INVOCATION_OBSERVED",
+                       selection_journal_sha256="f"*64)
+    process = physical.processes[0]
+    proof = {
+        "component": physical.component,
+        "selection_journal_sha256": physical.selection_journal_sha256,
+        "boot_id": "previous-boot",
+        "process": {"unit": process.unit, "pid": process.pid + 1,
+                    "start_ticks": "previous-ticks", "n_restarts": 4,
+                    "invocation_id": "a"*32},
+    }
+    monkeypatch.setattr(host, "_ctl", lambda *args: "b"*32)
+    backfill.verify_lineage_invocation(physical, proof, observation_only=True)

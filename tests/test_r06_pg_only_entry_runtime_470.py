@@ -611,7 +611,10 @@ def test_component_actor_refuses_unpinned_root_without_legacy_fallback(
     (6, 6, "ACTIVE", "a" * 40, "R06_DISPATCH_PIN_EXPIRED"),
     (3, 3, "GAP", "a" * 40, "R06_DISPATCH_SOURCE_IDENTITY_CHANGED"),
     (3, 3, "ACTIVE", "f" * 40, "R06_DISPATCH_SOURCE_IDENTITY_CHANGED"),
+    (0, -30, "ACTIVE", "a" * 40, None),
     (0, -31, "ACTIVE", "a" * 40, "R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT"),
+    (0, -40, "ACTIVE", "a" * 40, "R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT"),
+    (0, 2, "ACTIVE", "a" * 40, None),
     (0, 3, "ACTIVE", "a" * 40, "R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT"),
     (-1, 0, "ACTIVE", "a" * 40, "R06_DISPATCH_SOURCE_CLOCK_INVALID"),
 ])
@@ -643,8 +646,20 @@ def test_dispatch_source_row_is_locked_before_clock(
             BOUNDARY + timedelta(seconds=clock_delta)
         )
     else:
-        with pytest.raises(mod.R06PublishedEntryBlocked, match=expected):
+        with pytest.raises(mod.R06PublishedEntryBlocked, match=expected) as caught:
             mod._locked_dispatch_at(db, pin=pin, source=source, at=BOUNDARY)
+        if expected == "R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT" and (
+            clock_delta - accepted_delta > 30
+        ):
+            assert type(caught.value) is mod.DispatchSourceStale
+            assert caught.value.evidence["source_age_seconds"] == clock_delta - accepted_delta
+            assert caught.value.evidence["max_source_age_seconds"] == 30
+            assert caught.value.evidence["publication_id"] == pin.publication_id
+            assert caught.value.evidence["last_accepted_at"] == (
+                BOUNDARY + timedelta(seconds=accepted_delta)
+            ).isoformat()
+        elif expected != "R06_DISPATCH_PIN_EXPIRED":
+            assert type(caught.value) is mod.R06PublishedEntryBlocked
 
 
 @pytest.mark.parametrize("reason,age,expected", [
@@ -919,3 +934,93 @@ def test_status_write_failure_cannot_restart_unknown_owner_state(capsys):
     assert "R06_WORKER_STATUS_WRITE_FAILED" in output
     assert "R06_PUBLICATION_AGE_WAIT_EXPIRED" in output
     assert "private path" not in output
+
+
+def test_stale_locked_source_rolls_back_and_retries_new_pin_in_same_worker(monkeypatch):
+    """Exercise the actual dispatch recovery loop, not a source-text predicate."""
+    from contextlib import contextmanager
+
+    loaded, producer, epoch = "d" * 40, "b" * 40, "a" * 32
+    bundle = SimpleNamespace(card=SimpleNamespace(strategy_id=MAIN_ID))
+    calls, statuses, commits, rollbacks, engines = [], [], [], [], []
+    monotonic = [100.0]
+    stopped = [False]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, _zone):
+            return BASE
+
+    class DB:
+        @contextmanager
+        def transaction(self):
+            try:
+                yield self
+            except mod.DispatchSourceStale:
+                rollbacks.append("both-scopes")
+                raise
+
+    writer, reader = DB(), DB()
+    pins = iter((44, 45, 45, 46))
+
+    def one_pin(*_args, **_kwargs):
+        value = next(pins)
+        return SimpleNamespace(publication_id=value, source_session_id=epoch,
+                               producer_release_commit=producer), {}, frozenset()
+
+    def new_engines(_bundles):
+        result = object()
+        engines.append(result)
+        return result
+
+    def process(db, *, pin, engines, **_kwargs):
+        assert db is writer
+        calls.append((pin.publication_id, engines))
+        with db.transaction():
+            if pin.publication_id == 45:
+                raise mod.DispatchSourceStale({
+                    "publication_id": 45, "source_session_id": epoch,
+                    "age_seconds": 1.0, "source_age_seconds": 40.0,
+                })
+        commits.append(pin.publication_id)
+        if pin.publication_id == 46:
+            stopped[0] = True
+        return 0, {}
+
+    def sleep(_delay):
+        monotonic[0] += 3.0
+
+    monkeypatch.setattr(mod, "datetime", Clock)
+    monkeypatch.setattr(mod.time, "monotonic", lambda: monotonic[0])
+    monkeypatch.setattr(mod.time, "sleep", sleep)
+    monkeypatch.setattr(mod, "_bundles", lambda *_args: (bundle,))
+    monkeypatch.setattr(mod, "_exact_scope_identity", lambda _bundle: ("same",))
+    monkeypatch.setattr(mod, "_engines", new_engines)
+    monkeypatch.setattr(mod, "_has_durable_decision_checkpoint", lambda *_args: True)
+    monkeypatch.setattr(mod, "_one_pin", one_pin)
+    monkeypatch.setattr(
+        mod, "_checkpoints", lambda *_args, **_kw: ((None, None, None, loaded),),
+    )
+    monkeypatch.setattr(mod, "_process_publication", process)
+    monkeypatch.setattr(
+        mod, "_require_no_exposure_or_requests",
+        lambda *_args: pytest.fail("existing checkpoints must not bootstrap"),
+    )
+    assert mod._run_pg_only_cycle(
+        writer, reader, loaded_commit=loaded, write_status=lambda **row: statuses.append(row),
+        detached_at=BASE, should_stop=lambda: stopped[0],
+        recovery_allowed=lambda: pytest.fail("must not replace source epoch"),
+    ) is False
+    assert commits == [44, 46]
+    assert rollbacks == ["both-scopes"]
+    assert [row[0] for row in calls] == [44, 45, 46]
+    assert calls[0][1] is calls[1][1] and calls[2][1] is not calls[1][1]
+    degraded = [
+        row for row in statuses if row["reason"] == "R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT"
+    ]
+    assert len(degraded) == 1
+    assert degraded[0]["state"] == "R06_PG_NO_ORDER_DEGRADED"
+    assert degraded[0]["sensor_status"]["last_accepted_publication_id"] == 44
+    assert degraded[0]["sensor_status"]["financial_ready"] is False
+    assert statuses[-1]["sensor_status"]["publication_id"] == 46
+    assert statuses[-1]["state"] == "R06_PG_NO_ORDER_SOURCE_ONLY"

@@ -77,11 +77,14 @@ def _canonical(value):
 
 def _verify_sources(installed, reviewed):
     _need(set(installed) == set(reviewed) == _SOURCE_KEYS, "SOURCE_SCOPE")
-    expected = {**{(name, path): blob for name in _CONSUMERS for path, blob in _COMMON.items()},
-                **{("ENTRY_OBSERVER", path): blob for path, blob in observer._SOURCE_BLOBS.items()}}
     _need(all(0 < len(installed[key]) <= 1024 * 1024 and installed[key] == reviewed[key]
-              and observer._blob(installed[key]) == blob
-              for key, blob in expected.items()), "SOURCE_IDENTITY")
+              for key in _SOURCE_KEYS), "SOURCE_IDENTITY")
+    _need(all(observer._blob(installed[name, path]) == blob
+              for name in _CONSUMERS for path, blob in _COMMON.items()), "SOURCE_IDENTITY")
+    _need(observer.source_blobs_match({
+        path: observer._blob(installed["ENTRY_OBSERVER", path])
+        for path in observer._SOURCE_BLOBS
+    }), "SOURCE_IDENTITY")
     _need(all(installed[name, path] == installed["ENTRY_OBSERVER", path]
               for name in _CONSUMERS for path in _COMMON), "SHARED_READER_DRIFT")
 

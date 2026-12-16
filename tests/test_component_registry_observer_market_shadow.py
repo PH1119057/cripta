@@ -91,6 +91,9 @@ def test_exact_r06_reader_and_admission(monkeypatch):
     proof = shadow.attest_observer_market_input(**args)
     assert proof["publication_id"] == 42 and proof["history_verified"] is False
     assert proof["financial_readiness"] == "NOT_CHECKED_HERE"
+    assert proof["source_blobs"][shadow._WORKER] == shadow._STALE_SOURCE_RECOVERY_WORKER_BLOB
+    assert shadow.source_blobs_match(shadow._SOURCE_BLOBS)
+    assert not shadow.source_blobs_match({**shadow._SOURCE_BLOBS, shadow._WORKER: "f"*40})
     assert read_pin.call_count == 2 and compat.call_count == 1
     for call in read_pin.call_args_list:
         assert call.args == (args["connection"],)
@@ -104,6 +107,9 @@ def test_exact_r06_reader_and_admission(monkeypatch):
     with pytest.raises(shadow.ObserverMarketShadowBlocked, match="COVERAGE"):
         backfill.build_initial_plan(**kwargs)
     assert backfill.build_initial_plan(**kwargs, market_shadow=(proof,)) == plan
+    # Retained initial-generation evidence uses the exact historical worker blob.
+    retained = {**proof, "source_blobs": dict(shadow._SOURCE_BLOBS)}
+    assert backfill.build_initial_plan(**kwargs, market_shadow=(retained,)) == plan
     with pytest.raises(shadow.ObserverMarketShadowBlocked, match="COVERAGE"):
         backfill.build_initial_plan(**kwargs, market_shadow=(proof, proof))
     for field, value in (
