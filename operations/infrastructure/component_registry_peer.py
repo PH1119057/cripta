@@ -33,6 +33,7 @@ from component_registry_writer import (
     RegistryWriteBlocked,
     build_plan,
     plan_admission,
+    plan_lineage,
 )
 
 _MODULES = (
@@ -71,6 +72,7 @@ def wire_plan(plan: RegistryPlan) -> dict[str, Any]:
         "installed_at": {row[0]: row[2].isoformat() for row in plan.members},
         "index": parse(plan.index),
         **({"admission": admission} if (admission := plan_admission(plan)) else {}),
+        **({"lineage": lineage} if (lineage := plan_lineage(plan)) else {}),
     }
 
 
@@ -80,7 +82,8 @@ def decode_plan(value: object) -> RegistryPlan:
     assert isinstance(value, dict)
     keys = {"generation_id", "previous_generation", "rollback_of",
             "releases", "contracts", "installed_at", "index"}
-    _need((set(value) == keys or set(value) == keys | {"admission"})
+    _need(keys <= set(value) <= keys | {"admission", "lineage"}
+          and isinstance(value.get("lineage", {}), dict)
           and isinstance(value.get("admission", {}), dict)
           and all(isinstance(v, dict) for v in value.get("admission", {}).values())
           and _generation(value["generation_id"])
@@ -117,7 +120,7 @@ def decode_plan(value: object) -> RegistryPlan:
             selected=tuple(ActiveSelection(generation, r, generation, r) for r in releases),
             provided=tuple(provided), required=tuple(required),
             installed_at={k: datetime.fromisoformat(v) for k, v in value["installed_at"].items()},
-            admission=value.get("admission"),
+            admission=value.get("admission"), lineage=value.get("lineage"),
         )
     except (TypeError, ValueError, KeyError, AttributeError) as exc:
         raise RegistryWriteBlocked("COMPONENT_REGISTRY_PEER_PLAN_FORMAT") from exc
