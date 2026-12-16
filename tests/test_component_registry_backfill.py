@@ -2071,7 +2071,9 @@ def test_transitional_publication_does_not_relabel_observation_receipts(tmp_path
     assert store.pending() is None and store.active() is None
 
 
-@pytest.mark.parametrize("fault", ["none", "pid", "ticks", "restarts", "invocation", "boot", "journal"])
+@pytest.mark.parametrize("fault", [
+    "none", "pid", "ticks", "restarts", "invocation", "boot", "journal",
+])
 def test_current_lineage_is_bound_to_the_exact_invocation(monkeypatch, fault):
     from dataclasses import replace
 
