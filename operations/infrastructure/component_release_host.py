@@ -3093,6 +3093,481 @@ def _verify_active_registry(
         os.close(fd)
 
 
+
+_LINEAGE_TARGETS = frozenset({"ENTRY_OBSERVER", "RUNTIME_RECOVERY_SUPERVISOR"})
+
+
+def _lineage_shadow(raw: bytes, *, expected: str, prior: Any, inventory: Any,
+                    module: Any, reviewed_main: str, git_bytes: Callable[..., bytes]) -> None:
+    """Reuse the exact full, protected 28-lane observation for this cohort."""
+    from component_registry_receipts import parse
+
+    _need(_hash(raw) == expected, "LINEAGE_SHADOW_DIGEST")
+    row = json.loads(raw)
+    comparison = row.get("comparison", {})
+    lanes = comparison.get("lanes", [])
+    _need(row.get("schema_version") == 1 and row.get("state") == "SHADOW_PARITY_VERIFIED"
+          and row.get("activation_authority") is False and row.get("registry_written") is False
+          and comparison.get("state") == "SHADOW_PARITY_VERIFIED"
+          and comparison.get("activation_authority") is False
+          and comparison.get("registry_written") is False
+          and len(lanes) == len(prior.resolutions) == 28
+          and {(x["consumer"], x["lane"]) for x in lanes} ==
+          {(r[0], r[2]) for r in prior.resolutions}
+          and all(x["directed"] == "COMPATIBLE" for x in lanes)
+          and all(r[-2] == "COMPATIBLE" for r in prior.resolutions),
+          "LINEAGE_SHADOW_LANES")
+    snapshot = module.inventory_snapshot(inventory)
+    _need(row.get("inventory_sha256") == module.inventory_digest(inventory)
+          and comparison.get("inventory_sha256") == row["inventory_sha256"]
+          and row.get("physical_inventory") == json.loads(_json(snapshot)),
+          "LINEAGE_SHADOW_COHORT")
+    main = row.get("reviewed_main")
+    _need(isinstance(main, str) and _SHA.fullmatch(main) is not None,
+          "LINEAGE_SHADOW_SOURCE")
+    git_bytes("merge-base", "--is-ancestor", main, reviewed_main)
+    _need(_hash(git_bytes("show", main + ":" + _SELECTOR_PATH)) ==
+          row.get("request_sha256"), "LINEAGE_SHADOW_REQUEST")
+    selected = parse(prior.index)
+    _need({m.component: m.release().release_id for m in inventory} ==
+          {k: v["release"]["release_id"] for k, v in selected["members"].items()},
+          "LINEAGE_SHADOW_RELEASE")
+
+
+def _lineage_process(member: Any) -> dict[str, Any]:
+    from dataclasses import asdict
+
+    _need(len(member.processes) == 1, "LINEAGE_PROCESS_SCOPE")
+    process = member.processes[0]
+    unit = process.unit
+    fields = dict(line.split("=", 1) for line in _ctl(
+        "show", unit, "-p", "MainPID", "-p", "NRestarts", "-p", "InvocationID",
+        "-p", "User", "-p", "Group", "-p", "ActiveState", "-p", "SubState",
+        "-p", "NeedDaemonReload", "-p", "Job",
+    ).splitlines() if "=" in line)
+    _need(fields["MainPID"] == str(process.pid)
+          and fields["NRestarts"] == str(process.n_restarts)
+          and fields["ActiveState"] == "active" and fields["SubState"] == "running"
+          and fields["NeedDaemonReload"] == "no" and fields["Job"] in ("", "0")
+          and fields["User"] == fields["Group"] == "cripta"
+          and re.fullmatch(r"[a-f0-9]{32}", fields["InvocationID"]) is not None
+          and fields["InvocationID"] != "0"*32, "LINEAGE_PROCESS_DRIFT")
+    proc = Path("/proc") / str(process.pid)
+    _need((proc / "stat").read_text().rsplit(")", 1)[1].split()[19] == process.start_ticks,
+          "LINEAGE_PROCESS_TICKS")
+    info = proc.stat()
+    _need(info.st_uid == pwd.getpwnam("cripta").pw_uid
+          and info.st_gid == grp.getgrnam("cripta").gr_gid, "LINEAGE_PROCESS_ACTOR")
+    return {**asdict(process), "invocation_id": fields["InvocationID"]}
+
+
+def _lineage_recovery_event(stage: Any, member: Any, journal: dict[str, Any]) -> dict[str, Any]:
+    """Fixed admin read of the actual completed event, never a recovery request."""
+    stage._require_ws_migration_capabilities()
+    sql = b"""
+SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY;
+SET LOCAL statement_timeout='10s';
+SET LOCAL lock_timeout='3s';
+SET LOCAL TIME ZONE 'UTC';
+SELECT json_build_object(
+ 'actor',current_user,'session',session_user,'database',current_database(),
+ 'read_only',current_setting('transaction_read_only'),
+ 'event',(SELECT row_to_json(e) FROM (
+   SELECT event_id,release_commit,blocked_at,recovered_at
+   FROM runtime.account_ws_technical_resume_events
+   WHERE trading_account_id='ta-853ac5fcd58185697396d33cd57459fa'
+     AND account_connector_id='ac-ec57819f875f1bfd929a382d6dc8a125'
+   ORDER BY event_id DESC LIMIT 1) e));
+"""
+    result = subprocess.run([
+        "/usr/sbin/runuser", "-u", "postgres", "--", "/usr/lib/postgresql/16/bin/psql",
+        "-X", "-w", "-h", "/var/run/postgresql", "-p", "5432", "-U", "postgres",
+        "-d", "cripta", "-qAt", "-v", "ON_ERROR_STOP=1", "--single-transaction", "--file=-",
+    ], input=sql, capture_output=True, check=False, timeout=30, cwd="/",
+        env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PGCONNECT_TIMEOUT": "5"})
+    _need(result.returncode == 0 and 0 < len(result.stdout) <= 4096,
+          "LINEAGE_RECOVERY_EVENT_READ")
+    row = json.loads(result.stdout)
+    event = row.get("event")
+    _need((row.get("actor"), row.get("session"), row.get("database"), row.get("read_only"))
+          == ("postgres", "postgres", "cripta", "on") and isinstance(event, dict)
+          and type(event.get("event_id")) is int and event["event_id"] > 0
+          and event["release_commit"] == journal["release"]
+          and datetime.fromisoformat(event["blocked_at"]) ==
+          datetime.fromisoformat(journal["blocked_at"]), "LINEAGE_RECOVERY_EVENT")
+    unit = member.processes[0].unit
+    started = int(_ctl("show", unit, "-p", "ExecMainStartTimestampMonotonic", "--value").strip())
+    elapsed = time.monotonic_ns() // 1000 - started
+    _need(started > 0 and elapsed >= 0, "LINEAGE_RECOVERY_PROCESS_START")
+    process_start = datetime.now(UTC) - timedelta(microseconds=elapsed)
+    _need(process_start <= datetime.fromisoformat(event["blocked_at"])
+          <= datetime.fromisoformat(event["recovered_at"]) <= datetime.now(UTC),
+          "LINEAGE_RECOVERY_EVENT_INVOCATION")
+    return {**event, "process_started_at": process_start.isoformat()}
+
+
+def _collect_current_lineage(
+    *, module: Any, stage: Any, adapter: Any, prior: Any, inventory: Any,
+    collect: Callable[[], Any], shadow_sha256: str, reviewed_main: str,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None], state_root: Path,
+) -> dict[str, str]:
+    """Independent role and continuous current-process acceptance; no service action."""
+    from component_registry_receipts import canonical, parse
+
+    members = {m.component: m for m in inventory}
+    observer_member, recovery_member = (members[c] for c in
+                                        ("ENTRY_OBSERVER", "RUNTIME_RECOVERY_SUPERVISOR"))
+    scope = stage.registered_component_scope()
+    observer = module._verified_adapter(
+        stage, "component_dependency_observer", stage._load_observer_dependency,
+        reviewed_main, git_bytes, state_root,
+    )
+    roots = {c: stage._COMPONENTS / scope[c][0] / "releases" / members[c].source_commit
+             for c in _LINEAGE_TARGETS}
+    dependencies = {c: adapter.parent / members[c].dependency_digest for c in _LINEAGE_TARGETS}
+    # All 24 current process bindings plus the existing evidence neighbor.
+    units = {p.unit for m in inventory for p in m.processes}
+    units.add("cripta-gateway-prearm@evidence.service")
+    def neighbors() -> dict[str, Any]:
+        return {u: _neighbor_unit(u) for u in sorted(units)}
+
+    baseline_neighbors = neighbors()
+    boot_path = Path("/proc/sys/kernel/random/boot_id")
+    boot_id = boot_path.read_text().strip()
+    processes = {c: _lineage_process(members[c]) for c in _LINEAGE_TARGETS}
+    inventory_hash = module.inventory_digest(inventory)
+    observer_root = roots["ENTRY_OBSERVER"]
+    observer_dep = dependencies["ENTRY_OBSERVER"]
+    observer_plan = {"source_commit": observer_member.source_commit,
+                     "producer_commit": members["MARKET_SOURCE"].source_commit}
+    recovery_owner = stage._OWNERS["RUNTIME_RECOVERY_SUPERVISOR"]
+    recovery_unit = recovery_member.processes[0].unit
+    writer_fields = dict(line.split("=", 1) for line in _ctl(
+        "show", recovery_unit, "-p", "User", "-p", "Group", "-p", "ProtectSystem",
+        "-p", "ReadWritePaths",
+    ).splitlines() if "=" in line))
+    journal_raw = stage._successor_writer_state(
+        writer_fields, journal=stage._RECOVERY_JOURNAL,
+        uid=pwd.getpwnam("cripta").pw_uid, gid=grp.getgrnam("cripta").gr_gid,
+    )
+    journal = json.loads(journal_raw)
+    _need(journal.get("phase") == "COMPLETE"
+          and journal.get("reason") == "SCOPED_TECHNICAL_LATCH_CLEARED",
+          "LINEAGE_RECOVERY_JOURNAL")
+    event = _lineage_recovery_event(stage, recovery_member, journal)
+    sql = git_bytes("show", recovery_member.source_commit + ":" + stage._WS_SQL_PATH)
+    schema_sha = stage._run_ws_schema_program(
+        sql, sql, "check_unchanged", record=lambda *args, **kwargs: None,
+    )
+    recovery_before = stage._next_monitor_status(recovery_owner)
+    _need(recovery_before.get("journal_sha256") == _hash(journal_raw)
+          and recovery_before["evidence"]["sub_ws_technical"]["state"] == "NO_LATCH"
+          and recovery_before["release"] == journal["release"], "LINEAGE_RECOVERY_BASELINE")
+
+    timing = _release_timing(reviewed_main, git_bytes, "ENTRY_OBSERVER")
+    started_at = datetime.now(UTC)
+    begin = time.monotonic()
+    previous = begin
+    max_gap = 0.0
+    initial = last = None
+    first_pub = last_pub = first_mtime = last_mtime = samples = 0
+    while True:
+        source_check()
+        _need(boot_path.read_text().strip() == boot_id and neighbors() == baseline_neighbors
+              and all(_lineage_process(members[c]) == processes[c] for c in _LINEAGE_TARGETS),
+              "LINEAGE_NEIGHBOR_OR_PROCESS_DRIFT")
+        status = stage._binding_status(observer._OWNER)
+        current = observer.run_probe(observer_dep, observer_root, observer._RUNNING_DB)
+        publication = observer.sample(
+            observer_plan, current, status, started=time.time()-30, now=time.time(),
+        )
+        observer.prove_owner(current["owners"][0], observer_member.processes[0].pid)
+        observer.prove_owner(current["source_owners"][0], members["MARKET_SOURCE"].processes[0].pid)
+        recovery = stage._next_monitor_status(recovery_owner)
+        mtime = stage._ws_file_observation(
+            recovery, recovery_before, started=time.time()-25, previous=last_mtime,
+        )
+        liveness = recovery["evidence"]["sub_ws_liveness"]
+        _need(liveness.get("state") == "OBSERVED_WITHIN_BUDGET"
+              and type(liveness.get("age_seconds")) in (int, float)
+              and 0 <= liveness["age_seconds"] <= 60, "LINEAGE_RECOVERY_LIVENESS")
+        now = time.monotonic()
+        _need(now-begin <= timing.total_seconds, "LINEAGE_STABILITY_DEADLINE")
+        if initial is None:
+            initial = current
+            first_pub, first_mtime = publication, mtime
+            started_at, begin = datetime.now(UTC), now
+        else:
+            _need(now-previous <= timing.max_sample_gap_seconds
+                  and publication >= last_pub, "LINEAGE_SAMPLE_GAP_OR_REGRESSION")
+            max_gap = max(max_gap, now-previous)
+            observer.preserve(last, current)
+        last, last_pub, last_mtime, previous = current, publication, mtime, now
+        samples += 1
+        if now-begin >= timing.stability_seconds:
+            break
+        time.sleep(timing.sample_seconds)
+    ended_at = datetime.now(UTC)
+    assert initial is not None and last is not None
+    observer.running_progress(initial, last, now=time.time())
+    _need(last_pub > first_pub and last_mtime-first_mtime >= 1770000,
+          "LINEAGE_ROLE_PROGRESS")
+    _need(stage._run_ws_schema_program(sql, sql, "check_unchanged",
+                                       record=lambda *args, **kwargs: None) == schema_sha,
+          "LINEAGE_SCHEMA_DRIFT")
+    event_after = _lineage_recovery_event(stage, recovery_member, journal)
+    _need({k: v for k, v in event_after.items() if k != "process_started_at"} ==
+          {k: v for k, v in event.items() if k != "process_started_at"},
+          "LINEAGE_RECOVERY_EVENT_DRIFT")
+    _need(module.inventory_digest(collect()) == inventory_hash
+          and neighbors() == baseline_neighbors
+          and all(_lineage_process(members[c]) == processes[c] for c in _LINEAGE_TARGETS)
+          and stage._next_monitor_status(recovery_owner)["journal_sha256"] == _hash(journal_raw),
+          "LINEAGE_FINAL_DRIFT")
+    source_check()
+    selected = parse(prior.index)
+    window = {"started_at": started_at.isoformat(), "ended_at": ended_at.isoformat(),
+              "seconds": previous-begin, "samples": samples, "max_gap_seconds": max_gap}
+    roles = {
+        "ENTRY_OBSERVER": {
+            "state": "R06_PG_NO_ORDER_SOURCE_ONLY",
+            "source_session_id": initial["source"]["source_session_id"],
+            "first_publication": first_pub, "last_publication": last_pub,
+            "initial_checkpoint_sha256": _hash(canonical(initial["rows"])),
+            "terminal_checkpoint_sha256": _hash(canonical(last["rows"])),
+            "history_preserved": True, "unique_owner_verified": True,
+        },
+        "RUNTIME_RECOVERY_SUPERVISOR": {
+            "state": "OBSERVE_ONLY", "journal_sha256": _hash(journal_raw),
+            "schema_sha256": schema_sha, "event_id": event["event_id"],
+            "release": event["release_commit"], "blocked_at": event["blocked_at"],
+            "recovered_at": event["recovered_at"], "process_started_at": event["process_started_at"],
+            "first_mtime_ms": first_mtime, "last_mtime_ms": last_mtime,
+            "liveness_max_age_seconds": 60, "no_dispatch": True,
+        },
+    }
+    _need(initial["source"]["source_session_id"] == last["source"]["source_session_id"],
+          "LINEAGE_SOURCE_EPOCH")
+    store = adapter._writer.receipts
+    result = {}
+    for component in sorted(_LINEAGE_TARGETS):
+        entry = selected["members"][component]
+        result[component] = store.record_lineage_proof(canonical({
+            "schema": 1, "state": "CURRENT_INVOCATION_ACCEPTED", "component": component,
+            "release": entry["release"], "prior_generation": prior.generation_id,
+            "prior_receipt_sha256": entry["receipt_digest"], "shadow_sha256": shadow_sha256,
+            "reviewed_main": reviewed_main, "inventory_sha256": inventory_hash,
+            "boot_id": boot_id, "process": processes[component],
+            "selection_journal_sha256": members[component].selection_journal_sha256,
+            "window": window, "role": roles[component],
+            "neighbors_sha256": _hash(canonical(baseline_neighbors)),
+            "activation_authority": False, "financial_readiness": "NOT_CHECKED_HERE",
+        }))
+    return result
+
+
+def _commit_lineage_plan(
+    *, adapter: Any, module: Any, prior: bytes, plan: Any, key: str,
+    collect: Callable[[], Any], source_check: Callable[[], None],
+) -> str:
+    """Same-artifact selection has no mechanical actuator; recover from actual DB state."""
+    from component_registry_receipts import canonical, digest, parse
+
+    writer = adapter._writer
+    store, db = writer.receipts, writer.database
+    candidate = plan.index
+    before, after = parse(prior), parse(candidate)
+    _need(plan.previous_generation == before["generation_id"] and plan.rollback_of is None
+          and {k: v["release"] for k, v in before["members"].items()} ==
+          {k: v["release"] for k, v in after["members"].items()}, "LINEAGE_PLAN_SCOPE")
+    fence = canonical({
+        "schema": 1, "previous_generation": before["generation_id"],
+        "previous_index_digest": digest(prior), "candidate_generation": plan.generation_id,
+        "candidate_index_digest": digest(candidate),
+    })
+    marker = canonical({"schema": 1, "request_sha256": key, "index_sha256": digest(candidate)})
+
+    def physical(index: bytes) -> Any:
+        source_check()
+        observed, pids = module.selected_readback(index, collect(), store)
+        _need(observed == index, "LINEAGE_PHYSICAL_INDEX")
+        adapter._loaded(index, pids)
+        source_check()
+        return pids
+
+    def verify_candidate_proofs() -> None:
+        from component_registry_writer import plan_lineage
+
+        rows = {m.component: m for m in collect()}
+        for c, proof in plan_lineage(plan).items():
+            module.verify_lineage_invocation(rows[c], store.read_lineage_proof(
+                proof, after["members"][c]["release"],
+            ))
+
+    source_check()
+    observed = db.observe(plan.generation_id)
+    terminal = store.transition_phase(key, "terminal")
+    if observed.active == candidate:
+        _need(observed.candidate == ("ACTIVE", plan.previous_generation, None)
+              and store.transition_phase(key, "commit-intent") == marker,
+              "LINEAGE_COMMIT_HISTORY")
+        pids = physical(candidate)
+        if store.pending() is not None:
+            _need(store.pending() == fence, "LINEAGE_FENCE")
+            _need(adapter.reconcile(verified_physical_index=candidate, loaded_pids=pids)
+                  == "ACTIVATED", "LINEAGE_RECONCILE")
+        _need(writer.selected_plan() == plan, "LINEAGE_TERMINAL_GRAPH")
+        outcome = canonical({"schema": 1, "result": "ACTIVATED",
+                             "index_sha256": digest(candidate)})
+        _need(terminal is None or terminal == outcome, "LINEAGE_TERMINAL_HISTORY")
+        store.record_transition_phase(key, "terminal", outcome)
+        return "ACTIVATED"
+    _need(observed.active == store.active() == prior and terminal is None
+          and observed.candidate in (None, ("PREPARED", plan.previous_generation, None))
+          and not observed.activation_evidence, "LINEAGE_PRIOR_OUTCOME")
+    pids = physical(prior)
+    if store.pending() is not None:
+        _need(store.pending() == fence and observed.candidate ==
+              ("PREPARED", plan.previous_generation, None), "LINEAGE_FENCE")
+        # A known uncommitted outcome restores the exact prior projection.
+        _need(adapter.reconcile(verified_physical_index=prior, loaded_pids=pids)
+              == "NOT_ACTIVATED", "LINEAGE_ROLLBACK")
+        if store.transition_phase(key, "commit-intent") is not None:
+            store.record_transition_phase(key, "terminal", canonical({
+                "schema": 1, "result": "NOT_ACTIVATED", "index_sha256": digest(prior),
+            }))
+            return "NOT_ACTIVATED"
+    _need(store.transition_phase(key, "commit-intent") is None, "LINEAGE_COMMIT_REPLAY")
+    verify_candidate_proofs()
+    if observed.candidate is None:
+        adapter.prepare(plan)
+    else:
+        store.verify_index(candidate)
+        db.verify_candidate(plan, prior)
+    # Complete all durable admission checks before opening the pending fence.
+    pids = physical(candidate)
+    adapter.begin_activation(plan)
+    _need(store.pending() == fence, "LINEAGE_FENCE")
+    store.verify_delivery_fence(prior, candidate)
+    db.verify_candidate(plan, prior)
+    try:
+        pids = physical(candidate)
+    except Exception:
+        # No commit intent exists, so a fresh prior readback can restore the fence.
+        old_pids = physical(prior)
+        _need(adapter.reconcile(verified_physical_index=prior, loaded_pids=old_pids)
+              == "NOT_ACTIVATED", "LINEAGE_ROLLBACK")
+        raise
+    store.record_transition_phase(key, "commit-intent", marker)
+    _need(adapter.activate(plan, verified_physical_index=candidate, loaded_pids=pids)
+          == "ACTIVATED", "LINEAGE_ACTIVATION")
+    physical(candidate)
+    _need(writer.selected_plan() == plan, "LINEAGE_TERMINAL_GRAPH")
+    store.record_transition_phase(key, "terminal", canonical({
+        "schema": 1, "result": "ACTIVATED", "index_sha256": digest(candidate),
+    }))
+    return "ACTIVATED"
+
+
+def _accept_current_component_lineage(
+    raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+    source_check: Callable[[], None], state_root: Path, backup_root: Path, lock_path: Path,
+) -> str:
+    """Only the reviewed fixed two-component request may close initial restrictions."""
+    request = json.loads(raw)
+    _need(set(request) == {"schema_version", "operation", "shadow_sha256", "prior_generation"}
+          and request["schema_version"] == 6
+          and request["operation"] == "ACCEPT_CURRENT_COMPONENT_LINEAGE"
+          and isinstance(request["shadow_sha256"], str)
+          and _DIGEST.fullmatch(request["shadow_sha256"]) is not None
+          and request["prior_generation"] == "initial-865-20261214",
+          "LINEAGE_REQUEST")
+    source_check()
+    key = _hash(raw)
+    _need(_reviewed_request_bytes(reviewed_main, key, git_bytes) == raw, "LINEAGE_SOURCE")
+    _protected(state_root, directory=True)
+    lock = _protected(lock_path)
+    fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        held = os.fstat(fd)
+        _need((held.st_dev, held.st_ino) == (lock.st_dev, lock.st_ino), "LINEAGE_LOCK")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        module, stage = _load_registry_inventory(
+            reviewed_main, git_bytes, source_check, state_root, lock_path, fd,
+        )
+        with module._pinned_preinitial_inventory(state_root, backup_root):
+            adapter = _load_registry_writer(reviewed_main, git_bytes, source_check,
+                                            state_root, lock_path, fd)
+            from component_registry_peer import decode_plan, wire_plan
+            from component_registry_receipts import canonical, parse
+            from component_registry_writer import build_lineage_acceptance_plan, plan_admission
+
+            writer = adapter._writer
+            store = writer.receipts
+
+            def collect() -> Any:
+                return _collect_registry_inventory(
+                    reviewed_main, git_bytes, source_check, state_root, backup_root,
+                    lock_path, fd, observation_only=True,
+                )
+
+            intent = store.transition_phase(key, "intent")
+            if intent is None:
+                prior = writer.selected_plan()
+                _need(prior.generation_id == request["prior_generation"]
+                      and set(plan_admission(prior)) == _LINEAGE_TARGETS,
+                      "LINEAGE_PRIOR_SCOPE")
+                inventory = collect()
+                index, pids = module.selected_readback(prior.index, inventory, store)
+                adapter._loaded(index, pids)
+                shadow = module._protected_read(
+                    state_root / ("registry-shadow-" + request["shadow_sha256"] + ".json"),
+                    4 * 1024 * 1024,
+                )
+                _lineage_shadow(shadow, expected=request["shadow_sha256"], prior=prior,
+                                inventory=inventory, module=module, reviewed_main=reviewed_main,
+                                git_bytes=git_bytes)
+                proofs = _collect_current_lineage(
+                    module=module, stage=stage, adapter=adapter, prior=prior, inventory=inventory,
+                    collect=collect, shadow_sha256=request["shadow_sha256"],
+                    reviewed_main=reviewed_main, git_bytes=git_bytes,
+                    source_check=source_check, state_root=state_root,
+                )
+                plan = build_lineage_acceptance_plan(
+                    prior=prior, generation_id="lineage-" + key, proof_sha256=proofs,
+                )
+                _need(set(proofs) == _LINEAGE_TARGETS and not plan_admission(plan),
+                      "LINEAGE_ACCEPTANCE_SCOPE")
+                prior_index = prior.index
+                store.record_transition_phase(key, "intent", canonical({
+                    "schema": 1, "request_sha256": key, "prior": parse(prior_index),
+                    "plan": wire_plan(plan),
+                }))
+            else:
+                saved = parse(intent)
+                _need(set(saved) == {"schema", "request_sha256", "prior", "plan"}
+                      and saved["schema"] == 1 and saved["request_sha256"] == key,
+                      "LINEAGE_INTENT")
+                prior_index, plan = canonical(saved["prior"]), decode_plan(saved["plan"])
+                _need(plan.generation_id == "lineage-" + key
+                      and plan.previous_generation == request["prior_generation"]
+                      and parse(prior_index)["generation_id"] == plan.previous_generation,
+                      "LINEAGE_INTENT_SCOPE")
+            result = _commit_lineage_plan(
+                adapter=adapter, module=module, prior=prior_index, plan=plan, key=key,
+                collect=collect, source_check=source_check,
+            )
+            _need(result == "ACTIVATED", "LINEAGE_NOT_ACTIVATED")
+            print("REGISTRY_LINEAGE_ACCEPTED=" + _json({
+                "generation_id": plan.generation_id, "components": sorted(_LINEAGE_TARGETS),
+                "index_sha256": _hash(plan.index), "financial_readiness": "NOT_CHECKED_HERE",
+                "activation_authority": False, "runtime_reinstalled": False,
+            }).decode("ascii"), flush=True)
+            return "COMPONENT_RUNTIME_ACCEPTED"
+    finally:
+        os.close(fd)
+
+
 def _parse_initial_registry_request(raw: bytes) -> str:
     try:
         value = json.loads(raw)
@@ -4049,6 +4524,14 @@ def run_component_release(
     _need(os.geteuid() == 0, "ROOT_REQUIRED")
     value = json.loads(raw)
     if isinstance(value, dict) and value.get("schema_version") == 6:
+        if value.get("operation") == "ACCEPT_CURRENT_COMPONENT_LINEAGE":
+            _need(registry_evidence is None and compatibility_check is None
+                  and observer_admission is None, "REGISTRY_LINEAGE_CALLBACK_SCOPE")
+            return _accept_current_component_lineage(
+                raw, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                source_check=source_check, state_root=state_root, backup_root=backup_root,
+                lock_path=lock_path,
+            )
         if value.get("operation") == "VERIFY_ACTIVE_COMPONENT_REGISTRY":
             _need(registry_evidence is None and compatibility_check is None
                   and observer_admission is None, "REGISTRY_ACTIVE_AUDIT_CALLBACK_SCOPE")
