@@ -2873,7 +2873,8 @@ def test_initial_registry_base_attestation_uses_producer_schema(monkeypatch, def
     account = tuple({"consumer": c, "lane": lane, "legacy_state": "COMPATIBLE"}
                     for c, lane in sorted(db.account.account_lanes()))
     entry_health = tuple({"consumer": c, "lane": lane, "legacy_ready": True,
-                          "directed_ready": True} for c, lane in sorted(health.entry_health_lanes()))
+                          "directed_ready": True}
+                         for c, lane in sorted(health.entry_health_lanes()))
     baseline = tuple({"consumer": c, "lane": lane, "legacy_baseline_result": "NOT_CURRENT",
                       "directed_baseline_result": "NOT_CURRENT"}
                      for c, lane in sorted(r06.baseline_lanes()))
