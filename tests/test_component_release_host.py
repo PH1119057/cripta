@@ -2181,6 +2181,51 @@ def test_shared_lock_bootstrap_rejects_foreign_path(tmp_path, monkeypatch):
     assert not list(tmp_path.iterdir())
 
 
+def test_current_lineage_bootstraps_missing_shared_lock_before_registry_rail(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    lock = tmp_path / host._SHARED_RELEASE_LOCK.name
+    state = tmp_path / "state"
+    state.mkdir()
+    raw = host._json({
+        "schema_version": 6,
+        "operation": "ACCEPT_CURRENT_COMPONENT_LINEAGE",
+        "shadow_sha256": "a" * 64,
+        "prior_generation": "initial-865-20261214",
+    })
+    calls = []
+
+    monkeypatch.setattr(host, "_SHARED_RELEASE_LOCK", lock)
+    monkeypatch.setattr(host.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_reviewed_request_bytes", lambda *_: raw)
+    monkeypatch.setattr(host, "_ensure_shared_release_lock",
+                        lambda path: (calls.append(path), path.touch()))
+
+    def protected(path, *, directory=False, **_kwargs):
+        if directory:
+            return SimpleNamespace(st_dev=1, st_ino=1)
+        info = path.stat()
+        return SimpleNamespace(st_dev=info.st_dev, st_ino=info.st_ino)
+
+    monkeypatch.setattr(host, "_protected", protected)
+    monkeypatch.setattr(
+        host, "_load_registry_inventory",
+        lambda *args: (_ for _ in ()).throw(RuntimeError("registry rail reached")),
+    )
+
+    with pytest.raises(RuntimeError, match="registry rail reached"):
+        host._accept_current_component_lineage(
+            raw, reviewed_main="b" * 40, git_bytes=lambda *_: b"",
+            source_check=lambda: None, state_root=state, backup_root=tmp_path,
+            lock_path=lock,
+        )
+
+    assert calls == [lock]
+    assert lock.is_file()
+
+
 
 @pytest.mark.parametrize("fault", ["none", "boot", "group", "hash", "preparation", "prior"])
 def test_preinitial_activation_receipt_is_not_a_registry_verdict(fault):

@@ -3500,6 +3500,11 @@ def _accept_current_component_lineage(
     source_check()
     key = _hash(raw)
     _need(_reviewed_request_bytes(reviewed_main, key, git_bytes) == raw, "LINEAGE_SOURCE")
+    if lock_path == _SHARED_RELEASE_LOCK and not os.path.lexists(lock_path):
+        # /run is recreated on boot. Restore the existing canonical transient
+        # lock before entering the lineage rail; no registry mutation occurs
+        # until the lock identity and non-blocking flock are verified below.
+        _ensure_shared_release_lock(lock_path)
     _protected(state_root, directory=True)
     lock = _protected(lock_path)
     fd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
