@@ -103,7 +103,10 @@ def test_input_file_permissions_and_link_boundary(tmp_path):
     p = tmp_path / "archive.deb"
     p.write_bytes(b"package")
     p.chmod(0o664)
-    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    fd = os.open(
+        tmp_path,
+        os.O_RDONLY | os.O_DIRECTORY,
+    )
     try:
         with pytest.raises(RuntimeError, match="INPUT_OWNER_MODE"):
             stage._owned_file(fd, p.name, os.geteuid(), 100)
@@ -120,7 +123,8 @@ def test_input_file_permissions_and_link_boundary(tmp_path):
 
 def test_current_request_and_exact_reviewed_manifest():
     root = Path(__file__).resolve().parents[1]
-    plan = stage.parse_request(b'''{
+    plan = stage.parse_request(
+        b'''{
   "schema_version": 5,
   "operation": "PREPARE_DEPENDENCY_BUNDLE",
   "manifest_sha256": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
@@ -129,7 +133,8 @@ def test_current_request_and_exact_reviewed_manifest():
   "candidate_receipt_sha256": "15bc4b1e72ebb67fe4481de3c98d7b1c7189fe77088d785d4ff77bc14b99b144",
   "candidate_source_commit": "b422c2121de4f243f76ee564682f0a229216cb72"
 }
-''')
+'''
+    )
     manifest = (root / stage._MANIFEST).read_bytes()
     recipe = (root / stage._RECIPE).read_bytes()
     files = stage.dep._records(manifest, plan["manifest_sha256"])
@@ -5705,10 +5710,18 @@ def test_entry_registry_preflight_fails_closed_before_switch(monkeypatch, compon
     assert len(calls) == 1
     command, kwargs = calls[0]
     assert command[0] == "/usr/bin/systemd-run"
-    assert "--unit=cripta-entry-registry-preflight-" + component.removeprefix("ENTRY_").lower() in command
+    assert (
+        "--unit=cripta-entry-registry-preflight-"
+        + component.removeprefix("ENTRY_").lower()
+        in command
+    )
     assert "--property=User=cripta" in command
     assert "--property=RestrictAddressFamilies=AF_UNIX" in command
-    assert "--property=LoadCredentialEncrypted=registry-reader-password:" + stage._ENTRY_READER_ROLES[component] in command
+    assert (
+        "--property=LoadCredentialEncrypted=registry-reader-password:"
+        + stage._ENTRY_READER_ROLES[component]
+        in command
+    )
     assert kwargs["timeout"] == 35 and kwargs["capture_output"] is True
     assert set(kwargs["env"]) == {"PATH", "LANG"}
     assert json.loads(command[-1]) == args
