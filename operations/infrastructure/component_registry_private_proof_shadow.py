@@ -70,17 +70,21 @@ _CONSUMER_FILES = {
             "09b390e26bcd5a2faffca84ac34ff9a57a22ba33",
     },
 }
-# Stage 1.2 reviewed Exit: a single exact owner-file set, not a hash union.
-_EXIT_DIRECTED_COMMIT = "5804a2c389fa7af7a6042ecdb50b39b29acc7261"
+# The installed Exit is the immutable published release selected by the
+# controller.  Its source scope is one exact owner-file set, not a hash union
+# with the earlier preinitial candidate.  Keep the source identity bound to
+# this published release so later implementation drift cannot be admitted by
+# the observation-only proof.
+_EXIT_DIRECTED_COMMIT = "31936b0899b16b69d57af66b94a60c41ae350947"
 _EXIT_DIRECTED_FILES = {
     "operations/connectivity/universal_exit_consumer.py":
-        "6f1628025b401bd5154a87ea881045cf1326bfd9",
+        "d72f42caaae4262ae64f1e8504246fa4262c4cc2",
     "operations/connectivity/p90_real_independent_exit.py":
         "2783b187ccb9be841a2298f7ef190a0a11064108",
     "operations/connectivity/p90_real_persistent_trail.py":
         "495bffdf91e2a1007b5da656a7fc075af5a78dd8",
     "operations/connectivity/p90_r06_exit_owner.py":
-        "de32360a8941fd78908eb696ba4e4559bd4f9cb0",
+        "3b60f595e81bbd206d3ea84fab8dd294f34dc544",
     "src/bybit_workbench/p90_exit_source_identity.py":
         "9a59064d3fe4808659e39f203e9b95142deac627",
 }
