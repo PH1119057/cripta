@@ -5664,3 +5664,52 @@ def test_entry_reader_unit_uses_only_exact_component_delivery(component):
         )
     with pytest.raises(RuntimeError, match="ENTRY_READER_UNIT_SCOPE"):
         stage._entry_reader_unit(replace(selected, local_sources=()), old)
+
+
+@pytest.mark.parametrize("component", ["ENTRY_MAIN", "ENTRY_SUB"])
+@pytest.mark.parametrize("outcome", ["pass", "nonzero", "wrong_output", "timeout", "wrong_scope"])
+def test_entry_registry_preflight_fails_closed_before_switch(monkeypatch, component, outcome):
+    calls = []
+    prior = {
+        "component_id": component, "release_id": "artifact-" + "a" * 64,
+        "source_commit": "a" * 40, "artifact_digest": "a" * 64,
+        "dependency_closure_digest": "d" * 64,
+    }
+    candidate = {**prior, "source_commit": "b" * 40,
+                 "artifact_digest": "b" * 64, "release_id": "artifact-" + "b" * 64}
+    if outcome == "wrong_scope":
+        candidate["component_id"] = "GATEWAY"
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(command[0], 35)
+        return SimpleNamespace(
+            returncode=1 if outcome == "nonzero" else 0,
+            stdout=(b"unexpected\n" if outcome == "wrong_output"
+                    else b"ENTRY_REGISTRY_AUTH_PREFLIGHT=PASS\n"),
+            stderr=b"must not propagate diagnostics",
+        )
+
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    args = dict(candidate=candidate, prior=prior, generation_id="lineage-test")
+    if outcome == "pass":
+        stage._entry_registry_preflight(**args)
+    else:
+        with pytest.raises(RuntimeError) as exc:
+            stage._entry_registry_preflight(**args)
+        assert "must not propagate" not in str(exc.value)
+    if outcome == "wrong_scope":
+        assert not calls
+        return
+    assert len(calls) == 1
+    command, kwargs = calls[0]
+    assert command[0] == "/usr/bin/systemd-run"
+    assert "--unit=cripta-entry-registry-preflight-" + component.removeprefix("ENTRY_").lower() in command
+    assert "--property=User=cripta" in command
+    assert "--property=RestrictAddressFamilies=AF_UNIX" in command
+    assert "--property=LoadCredentialEncrypted=registry-reader-password:" + stage._ENTRY_READER_ROLES[component] in command
+    assert kwargs["timeout"] == 35 and kwargs["capture_output"] is True
+    assert set(kwargs["env"]) == {"PATH", "LANG"}
+    assert json.loads(command[-1]) == args
+    assert not any(arg in ("stop", "restart", "daemon-reload") for arg in command)
