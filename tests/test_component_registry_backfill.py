@@ -824,6 +824,10 @@ def test_selected_readback_requires_exact_sealed_admission(tmp_path, component, 
     full = stage("full", prior)
     new = stage("new", candidate)
     assert backfill.selected_readback(old, (prior,), store)[0] == old
+    if component == "EXIT":
+        assert backfill.selected_readback(full, (prior,), store, observation_only=True)[0] == full
+        with pytest.raises(backfill.BackfillBlocked, match="SELECTED_ADMISSION_DRIFT"):
+            backfill.selected_readback(full, (prior,), store)
     with pytest.raises(backfill.BackfillBlocked, match="SELECTED_ADMISSION_DRIFT"):
         backfill.selected_readback(full, (prior,), store)
     assert backfill.transition_readback(old, new, (candidate,), store)[0] == new

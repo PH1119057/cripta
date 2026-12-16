@@ -3534,8 +3534,10 @@ def selected_readback(
         if observed is not None:
             body = receipts._pending_member(selected, member.component, asdict(member.release()))
             if "lineage_proof_sha256" not in body:
-                need(_canonical(body.get("admission")) == _canonical(observed),
-                     "SELECTED_ADMISSION_DRIFT")
+                if not (observation_only and member.component == "EXIT"
+                        and body.get("admission") is None):
+                    need(_canonical(body.get("admission")) == _canonical(observed),
+                         "SELECTED_ADMISSION_DRIFT")
             else:
                 proof = receipts.read_lineage_proof(
                     body["lineage_proof_sha256"], asdict(member.release()),
