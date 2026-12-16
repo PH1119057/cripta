@@ -701,7 +701,16 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
         gate._job_write(parent, gate._JOB_RESUME, envelope)
     finally:
         os.close(parent)
-    assert gate.take_job_submission(transport_root) == (intent_raw, key, True)
+    parent = gate._job_root(transport_root)
+    lock_fd = os.open(gate._JOB_LOCK, os.O_CREAT | os.O_RDWR, 0o600,
+                      dir_fd=parent)
+    try:
+        import fcntl
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert gate.take_job_submission(transport_root) == (intent_raw, key, True)
+    finally:
+        os.close(lock_fd)
+        os.close(parent)
     assert not (transport_root / gate._JOB_RESUME).exists()
     assert (transport_root / gate._JOB_CLAIMED).exists()
 
