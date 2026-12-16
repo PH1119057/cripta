@@ -409,7 +409,8 @@ def test_market_quote_pending_snapshot_retry_is_bounded(monkeypatch, capsys, cas
 def test_combined_ref_age_retry_diagnostic_keeps_exact_symbol_and_reason():
     from bybit_workbench.p90_registry_market_input import MarketQuoteRefAgePending
 
-    reason = "MARKET_SHADOW_INPUT_UNVERIFIED:market-quote:ARBUSDT:R10_EXECUTION_TICKER_REF_OR_AGE_INVALID"
+    reason = ("MARKET_SHADOW_INPUT_UNVERIFIED:market-quote:ARBUSDT:"
+              "R10_EXECUTION_TICKER_REF_OR_AGE_INVALID")
     exc = MarketQuoteRefAgePending(reason, component="EXIT", lane="market-quote", symbol="ARBUSDT")
     row = collector._failure_diagnostic(exc, 1, retry=True)
     result = SimpleNamespace(

@@ -305,7 +305,9 @@ def _safe_reason(kind, reason):
     if re.fullmatch(r"(?:R06_|R08_|R10_|MARKET_SHADOW_|OBSERVER_MARKET_SHADOW_|"
                     r"BLOCKED_INPUT_CONTRACT:)[A-Z0-9_:]{1,160}", reason):
         return reason
-    if kind in ("DirectedMarketInputBlocked", "MarketQuoteSamplePending", "MarketQuoteRefAgePending"):
+    if kind in (
+        "DirectedMarketInputBlocked", "MarketQuoteSamplePending", "MarketQuoteRefAgePending",
+    ):
         if re.fullmatch(
             r"(?:MARKET_SHADOW_DIVERGENCE|MARKET_SHADOW_NO_POSITIVE_SAMPLE):"
             r"market-(?:publication|quote)", reason,
