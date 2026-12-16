@@ -173,10 +173,14 @@ def attest_market_input_lanes(
                 requirement=contract.requires(consumers[component], lane, "MARKET_SOURCE"),
             )
         except (KeyError, TypeError, ValueError, UnicodeError) as exc:
-            raise DirectedMarketInputBlocked("MARKET_SHADOW_RECEIPT_IDENTITY") from exc
+            raise DirectedMarketInputBlocked(
+                "MARKET_SHADOW_RECEIPT_IDENTITY", component=component, lane=lane,
+            ) from exc
         if (decision.state != ResolutionState.COMPATIBLE or decision.provider != provider
                 or (generation is not None and decision.generation_id != generation)):
-            raise DirectedMarketInputBlocked("MARKET_SHADOW_SELECTED_PROVIDER")
+            raise DirectedMarketInputBlocked(
+                "MARKET_SHADOW_SELECTED_PROVIDER", component=component, lane=lane,
+            )
         generation = decision.generation_id
         selected[(component, lane)] = hashlib.sha256(raw).hexdigest()
 

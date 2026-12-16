@@ -340,7 +340,7 @@ def test_market_child_diagnostic_rejects_fabricated_coordinates(fault):
     assert collector._child_refusal(result) == "CHILD_REFUSED"
 
 
-@pytest.mark.parametrize("case", ["recover", "exhaust", "structural"])
+@pytest.mark.parametrize("case", ["recover", "exhaust", "structural", "invalid_pending_reason"])
 def test_market_quote_pending_snapshot_retry_is_bounded(monkeypatch, capsys, case):
     import psycopg
 
@@ -375,6 +375,10 @@ def test_market_quote_pending_snapshot_retry_is_bounded(monkeypatch, capsys, cas
         assert db.read_only and db.isolation_level == psycopg.IsolationLevel.REPEATABLE_READ
         if case == "structural":
             raise DirectedMarketInputBlocked(
+                "MARKET_SHADOW_DIVERGENCE:market-quote", component="EXIT", lane="market-quote",
+            )
+        if case == "invalid_pending_reason":
+            raise MarketQuoteSamplePending(
                 "MARKET_SHADOW_DIVERGENCE:market-quote", component="EXIT", lane="market-quote",
             )
         if case == "exhaust" or len(calls) == 1:

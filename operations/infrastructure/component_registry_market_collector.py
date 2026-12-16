@@ -253,7 +253,8 @@ def serve_snapshot(request):
                 ClosedRefTemporarilyUnavailable, ObserverPublicationPending,
                 MarketQuoteSamplePending,
             ))
-            retry = temporary and attempt < 2
+            retry = (temporary and _TEMPORARY_REASONS.get(type(exc).__name__) == str(exc)
+                     and attempt < 2)
             print(_DIAGNOSTIC_PREFIX + _canonical(
                 _failure_diagnostic(exc, attempt + 1, retry=retry)
             ).decode("ascii"), file=sys.stderr, flush=True)
