@@ -611,7 +611,10 @@ def test_component_actor_refuses_unpinned_root_without_legacy_fallback(
     (6, 6, "ACTIVE", "a" * 40, "R06_DISPATCH_PIN_EXPIRED"),
     (3, 3, "GAP", "a" * 40, "R06_DISPATCH_SOURCE_IDENTITY_CHANGED"),
     (3, 3, "ACTIVE", "f" * 40, "R06_DISPATCH_SOURCE_IDENTITY_CHANGED"),
+    (0, -30, "ACTIVE", "a" * 40, None),
     (0, -31, "ACTIVE", "a" * 40, "R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT"),
+    (0, -40, "ACTIVE", "a" * 40, "R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT"),
+    (0, 2, "ACTIVE", "a" * 40, None),
     (0, 3, "ACTIVE", "a" * 40, "R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT"),
     (-1, 0, "ACTIVE", "a" * 40, "R06_DISPATCH_SOURCE_CLOCK_INVALID"),
 ])
@@ -643,8 +646,20 @@ def test_dispatch_source_row_is_locked_before_clock(
             BOUNDARY + timedelta(seconds=clock_delta)
         )
     else:
-        with pytest.raises(mod.R06PublishedEntryBlocked, match=expected):
+        with pytest.raises(mod.R06PublishedEntryBlocked, match=expected) as caught:
             mod._locked_dispatch_at(db, pin=pin, source=source, at=BOUNDARY)
+        if expected == "R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT" and (
+            clock_delta - accepted_delta > 30
+        ):
+            assert type(caught.value) is mod.DispatchSourceStale
+            assert caught.value.evidence["source_age_seconds"] == clock_delta - accepted_delta
+            assert caught.value.evidence["max_source_age_seconds"] == 30
+            assert caught.value.evidence["publication_id"] == pin.publication_id
+            assert caught.value.evidence["last_accepted_at"] == (
+                BOUNDARY + timedelta(seconds=accepted_delta)
+            ).isoformat()
+        elif expected != "R06_DISPATCH_PIN_EXPIRED":
+            assert type(caught.value) is mod.R06PublishedEntryBlocked
 
 
 @pytest.mark.parametrize("reason,age,expected", [
