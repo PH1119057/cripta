@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -206,3 +206,40 @@ def test_fixed_market_shadow_rejects_scope_receipt_and_publication_split(monkeyp
         market.attest_market_input_lanes(
             _shadow_db(), observed_at=NOW, provider=SOURCE, consumers=consumers, receipts=receipts,
         )
+
+
+@pytest.mark.parametrize("case", ["age", "source_age", "identity", "future", "malformed", "fresh"])
+def test_quote_combined_ref_age_refusal_only_retries_proved_age(monkeypatch, case):
+    def pin_for(symbol):
+        pin = _pin(symbol)
+        ref = {
+            "source_session_id": pin.source_session_id, "instrument_id": pin.instrument_id,
+            "external_symbol": symbol, "product_category": "LINEAR",
+            "observed_second": NOW - timedelta(seconds=2.5),
+            "source_time_max": NOW - timedelta(seconds=1.5),
+        }
+        if case == "source_age":
+            ref.update(observed_second=NOW, source_time_max=NOW - timedelta(seconds=2.5))
+        elif case == "identity":
+            ref["instrument_id"] = "foreign"
+        elif case == "future":
+            ref["source_time_max"] = NOW + timedelta(seconds=1)
+        elif case == "malformed":
+            ref["observed_second"] = "invalid"
+        elif case == "fresh":
+            ref["observed_second"] = NOW
+        return replace(pin, compact_refs={"TICKER": ref})
+
+    monkeypatch.setattr(market, "read_market_publication_pin",
+                        lambda _db, *, symbol, observed_at: pin_for(symbol))
+    monkeypatch.setattr(market, "read_r10_execution_quote", Mock(
+        side_effect=R10ExecutionPublicationUnavailable("R10_EXECUTION_TICKER_REF_OR_AGE_INVALID")
+    ))
+    consumers, receipts = _shadow_receipts()
+    with pytest.raises(market.DirectedMarketInputBlocked, match="REF_OR_AGE_INVALID") as caught:
+        market.attest_market_input_lanes(
+            _shadow_db(), observed_at=NOW, provider=SOURCE, consumers=consumers, receipts=receipts,
+        )
+    exc = caught.value
+    assert exc.market_component == "EXIT" and exc.market_symbol == "APTUSDT"
+    assert isinstance(exc, market.MarketQuoteRefAgePending) == (case in {"age", "source_age"})

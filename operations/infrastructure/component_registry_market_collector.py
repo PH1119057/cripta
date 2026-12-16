@@ -230,7 +230,10 @@ def serve_snapshot(request):
         ObserverPublicationPending,
     )
 
-    from bybit_workbench.p90_registry_market_input import MarketQuoteSamplePending
+    from bybit_workbench.p90_registry_market_input import (
+        MarketQuoteRefAgePending,
+        MarketQuoteSamplePending,
+    )
 
     # Only exact typed temporary refusals may request a new complete
     # atomic snapshot. Structural, identity and other refusals stay fatal.
@@ -251,9 +254,9 @@ def serve_snapshot(request):
         except Exception as exc:
             temporary = isinstance(exc, (
                 ClosedRefTemporarilyUnavailable, ObserverPublicationPending,
-                MarketQuoteSamplePending,
+                MarketQuoteSamplePending, MarketQuoteRefAgePending,
             ))
-            retry = (temporary and _TEMPORARY_REASONS.get(type(exc).__name__) == str(exc)
+            retry = (temporary and _temporary_reason(type(exc).__name__, str(exc))
                      and attempt < 2)
             print(_DIAGNOSTIC_PREFIX + _canonical(
                 _failure_diagnostic(exc, attempt + 1, retry=retry)
@@ -270,7 +273,8 @@ _TYPED_EXCEPTIONS = frozenset({
     "ObserverPublicationPending", "ClosedRefTemporarilyUnavailable",
     "ClosedRefStructuralError", "EntryPublicationUnavailable", "ExitPublicationUnavailable",
     "R10ExecutionPublicationUnavailable", "DirectedMarketInputBlocked",
-    "MarketQuoteSamplePending", "ObserverMarketShadowBlocked", "MarketCollectorBlocked",
+    "MarketQuoteSamplePending", "MarketQuoteRefAgePending",
+    "ObserverMarketShadowBlocked", "MarketCollectorBlocked",
 })
 _OTHER_EXCEPTIONS = frozenset({
     "KeyError", "TypeError", "ValueError", "AttributeError", "ImportError",
@@ -286,13 +290,22 @@ _TEMPORARY_REASONS = {
 }
 
 
+def _temporary_reason(kind, reason):
+    if kind == "MarketQuoteRefAgePending":
+        return reason in {
+            "MARKET_SHADOW_INPUT_UNVERIFIED:market-quote:" + symbol
+            + ":R10_EXECUTION_TICKER_REF_OR_AGE_INVALID" for symbol in _SYMBOLS
+        }
+    return _TEMPORARY_REASONS.get(kind) == reason
+
+
 def _safe_reason(kind, reason):
     if kind not in _TYPED_EXCEPTIONS or not isinstance(reason, str) or len(reason) > 240:
         return "UNCLASSIFIED"
     if re.fullmatch(r"(?:R06_|R08_|R10_|MARKET_SHADOW_|OBSERVER_MARKET_SHADOW_|"
                     r"BLOCKED_INPUT_CONTRACT:)[A-Z0-9_:]{1,160}", reason):
         return reason
-    if kind in ("DirectedMarketInputBlocked", "MarketQuoteSamplePending"):
+    if kind in ("DirectedMarketInputBlocked", "MarketQuoteSamplePending", "MarketQuoteRefAgePending"):
         if re.fullmatch(
             r"(?:MARKET_SHADOW_DIVERGENCE|MARKET_SHADOW_NO_POSITIVE_SAMPLE):"
             r"market-(?:publication|quote)", reason,
@@ -362,7 +375,7 @@ def _child_diagnostics(result):
                 or row["disposition"] not in {"RETRY", "STOP"}
                 or (rows and rows[-1]["disposition"] != "RETRY")
                 or (row["disposition"] == "RETRY" and (
-                    row["attempt"] == 3 or _TEMPORARY_REASONS.get(kind) != reason
+                    row["attempt"] == 3 or not _temporary_reason(kind, reason)
                 ))):
             return ()
         rows.append(row)

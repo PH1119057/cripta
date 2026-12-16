@@ -11,7 +11,7 @@ import json
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from .component_compatibility_registry import (
@@ -44,6 +44,10 @@ class DirectedMarketInputBlocked(RuntimeError):
 
 class MarketQuoteSamplePending(DirectedMarketInputBlocked):
     """All quote samples refused for exact, reviewed freshness predicates."""
+
+
+class MarketQuoteRefAgePending(DirectedMarketInputBlocked):
+    """The original combined ref/age refusal is proved age-only in this snapshot."""
 
 
 def selected_provider(selection: RuntimeSelection, lane: str,
@@ -138,6 +142,41 @@ _QUOTE_FRESHNESS_REFUSALS = frozenset({
 })
 
 
+def _quote_ref_age_only(pin: ExitPublicationPin, symbol: str, observed_at: datetime) -> bool:
+    """Disambiguate the pinned R10 reader's combined refusal without accepting it.
+
+    The reader's default bound is two seconds. This observation can request
+    another complete read-only snapshot, never turn stale data into evidence.
+    Unknown, mismatched, malformed or future references remain fatal.
+    """
+    if not isinstance(pin.compact_refs, dict):
+        return False
+    ref = pin.compact_refs.get("TICKER")
+    if not isinstance(ref, dict) or (
+        ref.get("source_session_id") != pin.source_session_id
+        or ref.get("instrument_id") != pin.instrument_id
+        or ref.get("external_symbol") != symbol
+        or ref.get("product_category") != "LINEAR"
+    ):
+        return False
+    try:
+        stamps = tuple(
+            datetime.fromisoformat(value) if isinstance(value, str) else value
+            for value in (ref.get("observed_second"), ref.get("source_time_max"))
+        )
+        if observed_at.utcoffset() != timedelta(0) or any(
+            not isinstance(value, datetime) or value.utcoffset() != timedelta(0)
+            for value in stamps
+        ):
+            return False
+        ages = tuple(observed_at - value for value in stamps)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return all(age >= timedelta(0) for age in ages) and any(
+        age > timedelta(seconds=2) for age in ages
+    )
+
+
 def attest_market_input_lanes(
     connection: Any, *, observed_at: datetime, provider: ComponentRelease,
     consumers: Mapping[str, ComponentRelease], receipts: Mapping[str, bytes],
@@ -187,6 +226,7 @@ def attest_market_input_lanes(
     # Independently verify actual publication identity even for a quote that
     # later refuses due to field freshness before returning its provider.
     pins = {}
+    publication_pins = {}
     for symbol in _SHADOW_SYMBOLS:
         try:
             pin = read_market_publication_pin(connection, symbol=symbol, observed_at=observed_at)
@@ -198,6 +238,7 @@ def attest_market_input_lanes(
             failure.market_symbol = symbol
             raise
         pins[symbol] = (pin.source_session_id, pin.publication_id)
+        publication_pins[symbol] = pin
     if len(set(pins.values())) != 1:
         raise DirectedMarketInputBlocked("MARKET_SHADOW_PUBLICATION_SPLIT")
 
@@ -231,7 +272,14 @@ def attest_market_input_lanes(
                 safe = reason if isinstance(reason, str) and re.fullmatch(
                     r"R(?:08|10)_[A-Z0-9_:]{1,140}", reason,
                 ) else "UNCLASSIFIED"
-                raise DirectedMarketInputBlocked(
+                refusal = (
+                    MarketQuoteRefAgePending
+                    if lane == "market-quote"
+                    and safe == "R10_EXECUTION_TICKER_REF_OR_AGE_INVALID"
+                    and _quote_ref_age_only(publication_pins[symbol], symbol, observed_at)
+                    else DirectedMarketInputBlocked
+                )
+                raise refusal(
                     f"MARKET_SHADOW_INPUT_UNVERIFIED:{lane}:{symbol}:{safe}",
                     component=component, lane=lane, symbol=symbol,
                 )

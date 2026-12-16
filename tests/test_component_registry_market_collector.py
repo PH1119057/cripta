@@ -404,3 +404,18 @@ def test_market_quote_pending_snapshot_retry_is_bounded(monkeypatch, capsys, cas
     assert len(rows) == (1 if case != "exhaust" else 3)
     assert rows[-1]["disposition"] == ("RETRY" if case == "recover" else "STOP")
     assert rows[-1]["attempt"] == len(rows)
+
+
+def test_combined_ref_age_retry_diagnostic_keeps_exact_symbol_and_reason():
+    from bybit_workbench.p90_registry_market_input import MarketQuoteRefAgePending
+
+    reason = "MARKET_SHADOW_INPUT_UNVERIFIED:market-quote:ARBUSDT:R10_EXECUTION_TICKER_REF_OR_AGE_INVALID"
+    exc = MarketQuoteRefAgePending(reason, component="EXIT", lane="market-quote", symbol="ARBUSDT")
+    row = collector._failure_diagnostic(exc, 1, retry=True)
+    result = SimpleNamespace(
+        stderr=collector._DIAGNOSTIC_PREFIX.encode() + collector._canonical(row),
+    )
+    assert collector._child_diagnostics(result) == (row,)
+    assert collector._temporary_reason(type(exc).__name__, reason)
+    assert not collector._temporary_reason(type(exc).__name__, reason.replace("ARBUSDT", "OTHER"))
+    assert not collector._temporary_reason("DirectedMarketInputBlocked", reason)
