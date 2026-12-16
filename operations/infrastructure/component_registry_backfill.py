@@ -2306,6 +2306,7 @@ def _exit_successor_sealed_evidence(
     outer inventory path separately checks the current selected invocation.
     """
     plan = selected.plan
+    prior_manifest_override: str | None = None
     if selected.artifact_selection is not None:
         previous = selected.artifact_selection
         rollback = selected.rollback_plan
@@ -2378,6 +2379,12 @@ def _exit_successor_sealed_evidence(
             prior_unit=prior, dependency=dependency,
             allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
         )
+        if allow_legacy_exit_preinitial:
+            prior_root = candidate_root.parent / plan["baseline_commit"]
+            _protected_chain(prior_root)
+            prior_manifest_override = digest(_protected_read(
+                prior_root / "COMPONENT_MANIFEST.json", 8 * 1024 * 1024,
+            ))
         prior_plan = {
             **original, "source_commit": plan["baseline_commit"],
             "manifest_sha256": plan["prior_manifest_sha256"],
@@ -2406,9 +2413,14 @@ def _exit_successor_sealed_evidence(
     receipt = _protected_read(
         state_root / ("successor-" + digest(selected.prepared) + ".json"), 4096,
     )
+    if prior_manifest_override is not None:
+        receipt_row = json.loads(receipt)
+        need(receipt_row.get("prior_manifest_sha256") == prior_manifest_override,
+             "EXIT_SUCCESSOR_PRIOR_MANIFEST")
     stage._verify_successor_prepared_receipt(
         selected.selection, selected.prepared, receipt, manifest=manifest,
         candidate_unit=unit, prior_pid=selected.prior_pid,
+        prior_manifest_sha256=prior_manifest_override,
         allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
     )
     _protected_chain(selected.backup)
