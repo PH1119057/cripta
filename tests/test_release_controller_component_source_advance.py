@@ -733,7 +733,7 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
         intent_raw, key, target=REMOTE, target_tree=REMOTE_TREE,
         operations=operations, resume=True,
     ) == "COMPLETE"
-    assert worker_calls == [(0, True), (1, False)]
+    assert worker_calls == [(0, False), (0, True), (1, False)]
     with operations._transaction() as db:
         assert db.execute(
             "SELECT COUNT(*) FROM release_job_component_recovery WHERE job_id=?",
