@@ -1752,7 +1752,7 @@ def test_default_registry_route_full_scope_pg16(
     for module in (host, stage):
         proxy = Mock(wraps=os)
         proxy.geteuid.return_value = 0
-        for flag in ("O_RDWR", "O_NOFOLLOW"):
+        for flag in ("O_RDWR", "O_NOFOLLOW", "O_CLOEXEC"):
             setattr(proxy, flag, getattr(os, flag))
         monkeypatch.setattr(module, "os", proxy)
     monkeypatch.setattr(host, "_protected", lambda path, **_: path.stat())
