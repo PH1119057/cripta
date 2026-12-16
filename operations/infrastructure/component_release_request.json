@@ -1,4 +1,4 @@
 {
   "schema_version": 6,
-  "operation": "VERIFY_ACTIVE_COMPONENT_REGISTRY"
+  "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"
 }
