@@ -581,7 +581,6 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
     )
     operations = github.OperationLedger(tmp_path / "operations.sqlite3")
     ledger = component_job.ReleaseJobLedger(operations)
-    ledger.admit(plan, source=(TARGET, TREE))
 
     # Exercise the actual reviewed transport boundary.  A direct call to
     # _run_reviewed_job would skip the pending -> claimed marker transition.
