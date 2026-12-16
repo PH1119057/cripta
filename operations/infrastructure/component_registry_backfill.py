@@ -2957,7 +2957,15 @@ def special_successor_selection(
 def _special_successor_history(
     stage: Any, state_root: Path, expected: Mapping[str, tuple[str, str]],
     before: Mapping[str, dict[str, str]], reviewed_main: str, git_bytes: Callable[..., bytes],
+    *, observation_only: bool = False,
 ) -> dict[str, AcceptedSpecialSuccessor]:
+    """Select the sealed special successor for inventory reconstruction.
+
+    Observation-only readback may see a new PID after reboot.  The terminal
+    journal remains the acceptance authority; the current unit is rechecked
+    independently by ``_special_successor_artifact`` and is never promoted by
+    this selector.
+    """
     paths = _inventory_history_paths(state_root, "successor-activation-*.jsonl")
     need(len(paths) <= _MAX_JOURNALS, "SPECIAL_SUCCESSOR_HISTORY_BOUNDS")
     result = {}
@@ -2979,8 +2987,9 @@ def _special_successor_history(
         component = selected.plan["component"]
         if expected.get(component) != (last["source_commit"], last["dependency_digest"]):
             continue
-        if any(before[unit]["MainPID"] != str(row["pid"])
-               for unit, row in last["registry_processes"].items()):
+        if (not observation_only and any(
+                before[unit]["MainPID"] != str(row["pid"])
+                for unit, row in last["registry_processes"].items())):
             continue
         need(component not in result, "SPECIAL_SUCCESSOR_HISTORY_AMBIGUOUS")
         result[component] = selected
@@ -2990,7 +2999,7 @@ def _special_successor_history(
 def _special_successor_artifact(
     stage: Any, selected: AcceptedSpecialSuccessor, dependency: Path,
     state_root: Path, backup_root: Path, reviewed_main: str,
-    git_bytes: Callable[..., bytes],
+    git_bytes: Callable[..., bytes], *, observation_only: bool = False,
 ) -> PhysicalMember:
     from component_release_host import _verify_rollback_checkpoint
     from component_release_runtime import SystemdComponentBindings
@@ -3088,8 +3097,10 @@ def _special_successor_artifact(
         process = _unit_proof(u, root, dependency, root / entry,
                               ("--sub-account=" + stage._TRADING_SUB,) if sub else (),
                               paths, account=account, cohort=cohort)
-        need(process.pid == identities[u]["pid"] and process.start_ticks == identities[u]["ticks"]
-             and process.n_restarts == 0, "SPECIAL_SUCCESSOR_LOADED_DRIFT")
+        same_invocation = (process.pid == identities[u]["pid"]
+                           and process.start_ticks == identities[u]["ticks"])
+        need((same_invocation or observation_only) and process.n_restarts == 0,
+             "SPECIAL_SUCCESSOR_LOADED_DRIFT")
         processes.append(process)
     journal = state_root / ("successor-activation-" + selected.key + ".jsonl")
     need(digest(_protected_read(journal)) == selected.journal_digest, "SPECIAL_SUCCESSOR_JOURNAL_DRIFT")
@@ -3175,6 +3186,7 @@ def _collect_inventory_body(
             expected[component] = identity
     special_successors = _special_successor_history(
         stage, state_root, expected, before, reviewed_main, git_bytes,
+        observation_only=observation_only,
     )
     file_successors = _file_successor_history(
         stage, state_root, backup_root, expected, before, reviewed_main, git_bytes,
@@ -3245,6 +3257,7 @@ def _collect_inventory_body(
             member = _special_successor_artifact(
                 stage, special_successors[component], bundles[expected[component][1]],
                 state_root, backup_root, reviewed_main, git_bytes,
+                observation_only=observation_only,
             )
             need(tuple(p.unit for p in member.processes) == units
                  and (member.source_commit, member.dependency_digest) == expected[component],
