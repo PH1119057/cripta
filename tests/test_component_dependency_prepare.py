@@ -2308,6 +2308,23 @@ def test_private_sealed_successor_receipt_binds_both_pids_and_unit_hashes():
         selection, request, receipt, manifest=b"manifest",
         candidate_unit=stage._private_pair_bytes(candidate), prior_pid=100, prior_pids=pids,
     )
+    reconciled = stage._successor_prepared_receipt(
+        request, manifest=b"manifest", candidate_unit=stage._private_pair_bytes(candidate),
+        prior_pid=100, prior_pids=pids, prior_manifest_sha256="1" * 64,
+        allow_legacy_exit_preinitial=True,
+    )
+    reconciled_selection = {"prepare_receipt_sha256": stage.dep.digest(reconciled)}
+    assert json.loads(reconciled)["prior_manifest_sha256"] == "1" * 64
+    stage._verify_successor_prepared_receipt(
+        reconciled_selection, request, reconciled, manifest=b"manifest",
+        candidate_unit=stage._private_pair_bytes(candidate), prior_pid=100, prior_pids=pids,
+        prior_manifest_sha256="1" * 64, allow_legacy_exit_preinitial=True,
+    )
+    with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_MANIFEST_SCOPE"):
+        stage._successor_prepared_receipt(
+            request, manifest=b"manifest", candidate_unit=stage._private_pair_bytes(candidate),
+            prior_pid=100, prior_pids=pids, prior_manifest_sha256="1" * 64,
+        )
     with pytest.raises(RuntimeError, match="SUCCESSOR_ACTIVATION_RECEIPT_DRIFT"):
         stage._verify_successor_prepared_receipt(
             selection, request, receipt, manifest=b"manifest",

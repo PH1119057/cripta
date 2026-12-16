@@ -3088,6 +3088,7 @@ def _selected_successor_preparation(
 def _successor_prepared_receipt(
     prepared: bytes, *, manifest: bytes, candidate_unit: bytes, prior_pid: int,
     prior_pids: dict[str, int] | None = None,
+    prior_manifest_sha256: str | None = None,
     allow_legacy_exit_preinitial: bool = False,
 ) -> bytes:
     plan = _successor_request(
@@ -3104,12 +3105,21 @@ def _successor_prepared_receipt(
               and len(set(prior_pids.values())) == 2, "SUCCESSOR_PRIVATE_PRIOR_PIDS")
     else:
         _need(prior_pids is None, "SUCCESSOR_PRIOR_PID_SCOPE")
+    if prior_manifest_sha256 is not None:
+        _need(allow_legacy_exit_preinitial
+              and isinstance(prior_manifest_sha256, str)
+              and _DIGEST.fullmatch(prior_manifest_sha256) is not None,
+              "SUCCESSOR_PRIOR_MANIFEST_SCOPE")
     return dep.canonical({
         "state": "SEALED_SUCCESSOR_PREPARED", "request_sha256": dep.digest(prepared),
         "component": plan["component"], "source_commit": plan["source_commit"],
         "manifest_sha256": dep.digest(manifest),
         "candidate_unit_sha256": dep.digest(candidate_unit),
-        "prior_pid": prior_pid, "prior_manifest_sha256": plan["prior_manifest_sha256"],
+        "prior_pid": prior_pid,
+        "prior_manifest_sha256": (
+            plan["prior_manifest_sha256"] if prior_manifest_sha256 is None
+            else prior_manifest_sha256
+        ),
         **({"prior_pids": prior_pids} if prior_pids is not None else {}),
         "dependency_digest": plan["dependency_digest"], "activation_authority": False,
         "sql_applied": False, "runtime_behavior_verified": False,
@@ -3120,12 +3130,14 @@ def _verify_successor_prepared_receipt(
     selection: dict[str, Any], prepared: bytes, receipt: bytes, *,
     manifest: bytes, candidate_unit: bytes, prior_pid: int,
     prior_pids: dict[str, int] | None = None,
+    prior_manifest_sha256: str | None = None,
     allow_legacy_exit_preinitial: bool = False,
 ) -> None:
     _need(dep.digest(receipt) == selection["prepare_receipt_sha256"]
           and receipt == _successor_prepared_receipt(
               prepared, manifest=manifest, candidate_unit=candidate_unit, prior_pid=prior_pid,
               prior_pids=prior_pids,
+              prior_manifest_sha256=prior_manifest_sha256,
               allow_legacy_exit_preinitial=allow_legacy_exit_preinitial,
           ), "SUCCESSOR_ACTIVATION_RECEIPT_DRIFT")
 
