@@ -1998,8 +1998,10 @@ def test_transitional_publication_does_not_relabel_observation_receipts(tmp_path
     )
     assert observed.index != published.index
     assert observed.releases == published.releases
-    observed_input = resolve_receipt_input(receipt=parse(dict(observed.receipts)[consumer.component]),
-                                           consumer=cv, requirement=requirement)
+    observed_input = resolve_receipt_input(
+        receipt=parse(dict(observed.receipts)[consumer.component]),
+        consumer=cv, requirement=requirement,
+    )
     assert observed_input.state == ResolutionState.COMPATIBLE
     blocked = resolve_receipt_input(receipt=parse(dict(published.receipts)[consumer.component]),
                                     consumer=cv, requirement=requirement)
