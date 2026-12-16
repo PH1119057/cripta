@@ -9,6 +9,7 @@ import stat
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -618,6 +619,7 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
         and node.name in {"ControllerError", "_bind_component_execution_generation",
                           "_run_reviewed_job"}
     ]
+    test_clock = SimpleNamespace(monotonic_ns=lambda: 2_000_000)
     ns = {
         "Any": object,
         "OperationLedger": github.OperationLedger,
@@ -625,7 +627,7 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
         "_JOB_MANAGEMENT_RECOVERY": "recovery.json",
         "SERVICE": "cripta-release-controller.service",
         "os": os,
-        "time": time,
+        "time": test_clock,
         "sys": sys,
         "json": __import__("json"),
         "re": __import__("re"),
