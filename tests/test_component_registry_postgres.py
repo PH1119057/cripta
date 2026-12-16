@@ -1819,6 +1819,31 @@ def test_default_registry_route_full_scope_pg16(
     monkeypatch.setattr(host, "_collect_registry_inventory", collect)
     monkeypatch.setattr(host, "_load_registry_shadow_verifiers", load_catalogue)
 
+    # Exercise the actual read-only dispatch with the real DB/peer/receipt
+    # graph before any successor is allowed to act.
+    audit = stage.dep.canonical({
+        "schema_version": 6, "operation": "VERIFY_ACTIVE_COMPONENT_REGISTRY",
+    })
+    assert host.run_component_release(
+        audit, reviewed_main=main, git_bytes=lambda *a: audit, source_check=lambda: None,
+        state_root=state_root, backup_root=tmp_path, lock_path=lock,
+    ) == "COMPONENT_STATUS_OBSERVED"
+    assert writer.selected_plan() == old
+    assert writer.receipts.pending() is None and state["actions"] == 0
+    with database._transaction(read_only=True) as db:
+        assert db.execute(
+            "SELECT count(*) FROM component_registry.deployment_generation"
+        ).fetchone() == (1,)
+        assert db.execute(
+            "SELECT count(*) FROM component_registry.compatibility_event"
+        ).fetchone() == (2,)
+    with pytest.raises(RuntimeError, match="REGISTRY_ACTIVE_AUDIT_SOURCE"):
+        host.run_component_release(
+            audit, reviewed_main=main, git_bytes=lambda *a: b"not-reviewed",
+            source_check=lambda: None, state_root=state_root,
+            backup_root=tmp_path, lock_path=lock,
+        )
+
     def actuate(*a, **kw):
         locked()
         assert writer.receipts.pending() is not None
