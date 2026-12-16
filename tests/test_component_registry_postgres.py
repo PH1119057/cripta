@@ -2033,3 +2033,119 @@ def test_transitional_registry_peer_prepare_activate_readback_and_rollback(regis
     assert writer.activate(rollback, verified_physical_index=rollback.index) == "ACTIVATED"
     assert writer.selected_plan() == rollback
     assert plan_admission(writer.selected_plan()) == admission
+
+
+@pytest.mark.parametrize("fault", ["none", "before-commit", "after-commit"])
+def test_same_artifact_lineage_transaction_reconciles_without_actuator(
+    registry_writer, monkeypatch, fault,
+):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from component_registry_receipts import canonical, parse
+    from component_registry_writer import (
+        build_lineage_acceptance_plan,
+        build_plan,
+        plan_admission,
+        plan_lineage,
+    )
+    from component_release_host import _commit_lineage_plan
+
+    from bybit_workbench.component_compatibility_registry import ActiveSelection, ComponentRelease
+
+    writer = registry_writer
+    store, db = writer.receipts, writer.database
+    component = "ENTRY_OBSERVER"
+    release = ComponentRelease(component, "v1", "a"*40, "b"*64, "c"*64)
+    admission = {component: {
+        "status": "TRANSITIONAL_ACCEPTED",
+        "lineage": "TRANSITIONAL_UNVERIFIED",
+        "reason": "HISTORICAL_PROCESS_LINEAGE_UNAVAILABLE",
+        "checked": ["current_artifact_digest"],
+        "skipped": ["historical_pid_start_time"],
+        "allowed_lanes": [],
+        "closure_event": "NEXT_COMPONENT_RELEASE_OR_FULL_ACCEPTANCE",
+    }}
+    prior = build_plan(
+        generation_id="lineage-g1", previous_generation=None,
+        selected=(ActiveSelection("lineage-g1", release, "lineage-g1", release),),
+        provided=(), required=(), installed_at={component: datetime(2026, 12, 5, tzinfo=UTC)},
+        admission=admission,
+    )
+    writer.prepare(prior)
+    writer.begin_activation(prior)
+    assert writer.activate(prior, verified_physical_index=prior.index) == "ACTIVATED"
+    entry = parse(prior.index)["members"][component]
+    proof = {
+        "schema": 1, "state": "CURRENT_INVOCATION_ACCEPTED", "component": component,
+        "release": entry["release"], "prior_generation": prior.generation_id,
+        "prior_receipt_sha256": entry["receipt_digest"], "shadow_sha256": "1"*64,
+        "reviewed_main": "2"*40, "inventory_sha256": "3"*64,
+        "boot_id": "12345678-1234-1234-1234-123456789abc",
+        "process": {"unit": "cripta-universal-entry-observer.service", "pid": 123,
+                    "start_ticks": "100", "n_restarts": 4, "invocation_id": "4"*32},
+        "selection_journal_sha256": "5"*64,
+        "window": {"started_at": "2026-12-16T10:00:00+00:00",
+                   "ended_at": "2026-12-16T10:30:00+00:00",
+                   "seconds": 1800, "samples": 361, "max_gap_seconds": 5},
+        "role": {"state": "R06_PG_NO_ORDER_SOURCE_ONLY", "source_session_id": "6"*32,
+                 "first_publication": 100, "last_publication": 200,
+                 "initial_checkpoint_sha256": "7"*64, "terminal_checkpoint_sha256": "8"*64,
+                 "history_preserved": True, "unique_owner_verified": True},
+        "neighbors_sha256": "9"*64, "activation_authority": False,
+        "financial_readiness": "NOT_CHECKED_HERE",
+    }
+    key = store.record_lineage_proof(canonical(proof))
+    assert store.read_lineage_proof(key, entry["release"]) == proof
+    plan = build_lineage_acceptance_plan(
+        prior=prior, generation_id="lineage-g2", proof_sha256={component: key},
+    )
+    assert plan.releases == prior.releases and plan.contracts == prior.contracts
+    assert plan.resolutions == prior.resolutions
+    module = SimpleNamespace(
+        selected_readback=lambda index, inventory, receipts: (index, {component: (123,)}),
+        verify_lineage_invocation=Mock(),
+    )
+    adapter = SimpleNamespace(
+        _writer=writer, _loaded=Mock(), prepare=writer.prepare,
+        begin_activation=writer.begin_activation,
+        activate=lambda candidate, verified_physical_index, loaded_pids: writer.activate(
+            candidate, verified_physical_index=verified_physical_index,
+        ),
+        reconcile=lambda verified_physical_index, loaded_pids: writer.reconcile(
+            verified_physical_index=verified_physical_index,
+        ),
+    )
+    args = dict(adapter=adapter, module=module, prior=prior.index, plan=plan,
+                key="a"*64, collect=lambda: (SimpleNamespace(component=component),),
+                source_check=Mock())
+    if fault != "none":
+        original = db.activate
+
+        def interrupted(candidate, previous):
+            if fault == "after-commit":
+                original(candidate, previous)
+            raise RuntimeError("lost activation response")
+
+        monkeypatch.setattr(db, "activate", interrupted)
+        with pytest.raises(RuntimeError, match="lost activation response"):
+            _commit_lineage_plan(**args)
+        assert store.pending() is not None
+        monkeypatch.setattr(db, "activate", original)
+    expected = "NOT_ACTIVATED" if fault == "before-commit" else "ACTIVATED"
+    assert _commit_lineage_plan(**args) == expected
+    assert _commit_lineage_plan(**args) == expected
+    assert store.pending() is None
+    selected = writer.selected_plan()
+    if expected == "ACTIVATED":
+        assert selected == plan
+        assert plan_lineage(selected) == {component: key}
+        assert not plan_admission(selected)
+        assert db.observe(plan.generation_id).candidate == (
+            "ACTIVE", prior.generation_id, None,
+        )
+    else:
+        assert selected == prior
+        assert plan_admission(selected) == admission
+        assert not plan_lineage(selected)
