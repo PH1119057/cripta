@@ -2999,7 +2999,8 @@ def test_common_ordinary_successor_supports_first_and_repeated_closure(component
 
 
 @pytest.mark.parametrize("component", ["ENTRY_MAIN", "ENTRY_SUB"])
-def test_entry_successor_uses_full_independent_archive_and_commit_marker(component):
+@pytest.mark.parametrize("directed", [False, True])
+def test_entry_successor_uses_full_independent_archive_and_commit_marker(component, directed):
     import io
     import tarfile
 
@@ -3013,6 +3014,8 @@ def test_entry_successor_uses_full_independent_archive_and_commit_marker(compone
              "src/bybit_workbench/old.py": b"old"}
     target = {"src/bybit_workbench/__init__.py": b"",
               "src/bybit_workbench/new.py": b"new"}
+    if directed:
+        target[stage._ENTRY_READER_SOURCE] = stage._ENTRY_READER_DELIVERY + b"\n"
     again = {**target, "src/bybit_workbench/new.py": b"newer"}
     trees = {baseline: prior, first: target, second: again}
 
@@ -3064,15 +3067,24 @@ def test_entry_successor_uses_full_independent_archive_and_commit_marker(compone
     assert root == old_root.parent / first
     assert set(files) == {*target, owner.entry, "COMPONENT_MANIFEST.json", "INSTALLED_COMMIT"}
     assert files["INSTALLED_COMMIT"] == (first + "\n").encode()
-    assert json.loads(files["COMPONENT_MANIFEST.json"])["changed_sources"] == [
-        "src/bybit_workbench/new.py", "src/bybit_workbench/old.py",
-    ]
+    changed = ["src/bybit_workbench/new.py", "src/bybit_workbench/old.py"]
+    if directed:
+        changed.append(stage._ENTRY_READER_SOURCE)
+    assert json.loads(files["COMPONENT_MANIFEST.json"])["changed_sources"] == sorted(changed)
+    assert selected.entry_reader_delivery is directed
+    assert (b"LoadCredentialEncrypted=" in unit) is directed
     assert b"CRIPTA_RELEASE_COMMIT=" + first.encode() in unit
     assert (b"BindsTo=cripta-private-runtime@%i.service" in unit) == (component == "ENTRY_SUB")
     _, new_root, new_files, new_unit = plan(first, second, files["COMPONENT_MANIFEST.json"], unit)
     assert new_root == old_root.parent / second
     assert new_files["INSTALLED_COMMIT"] == (second + "\n").encode()
     assert b"CRIPTA_RELEASE_COMMIT=" + second.encode() in new_unit
+    assert (b"LoadCredentialEncrypted=" in new_unit) is directed
+    if directed:
+        trees[second] = {k: v for k, v in again.items() if k != stage._ENTRY_READER_SOURCE}
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ENTRY_READER_DELIVERY_REMOVED"):
+            plan(first, second, files["COMPONENT_MANIFEST.json"], unit)
+        trees[second] = again
     trees[first] = {**target, "src/bybit_workbench/foreign.py": b"unexpected"}
     with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_MANIFEST"):
         plan(first, second, files["COMPONENT_MANIFEST.json"], unit)
@@ -5619,3 +5631,36 @@ def test_job_owner_vocabulary_matches_existing_registered_physical_scope():
     scope = stage.registered_component_scope()
     assert frozenset(scope) == REGISTERED_COMPONENTS
     assert len(scope) == 23 and sum(len(units) for _, units in scope.values()) == 24
+
+
+@pytest.mark.parametrize("component", ["ENTRY_MAIN", "ENTRY_SUB"])
+def test_entry_reader_unit_uses_only_exact_component_delivery(component):
+    from dataclasses import replace
+
+    owner = stage._TRADING_ENTRY_OWNERS[component]
+    template = (Path(__file__).resolve().parents[1] / owner.prior_fixture).read_bytes()
+    root = stage._COMPONENTS / owner.root_name / "releases" / ("a" * 40)
+    dep = stage._COMPONENTS / "dependencies" / ("b" * 64)
+    old = stage.owner_binding(owner, template, root, dep)
+    assert b"LoadCredential" not in old
+    selected = replace(owner, local_sources=(
+        "src/bybit_workbench/__init__.py", stage._ENTRY_READER_SOURCE,
+    ), entry_reader_delivery=True)
+    unit = stage.owner_binding(selected, template, root, dep)
+    role = stage._ENTRY_READER_ROLES[component]
+    directive = ("LoadCredentialEncrypted=registry-reader-password:" + role + "\n").encode()
+    assert unit.count(directive) == 1
+    assert unit.replace(directive, b"") == old
+    other = "ENTRY_MAIN" if component == "ENTRY_SUB" else "ENTRY_SUB"
+    assert stage._ENTRY_READER_ROLES[other].encode() not in unit
+    assert stage._file_successor_owner_matches(selected)
+    with pytest.raises(RuntimeError, match="ENTRY_READER_UNIT_CREDENTIAL_DRIFT"):
+        stage._entry_reader_unit(selected, old.replace(
+            b"[Service]\n", b"[Service]\nLoadCredential=foreign:/tmp/foreign\n",
+        ))
+    with pytest.raises(RuntimeError, match="ENTRY_READER_UNIT_SCOPE"):
+        stage._entry_reader_unit(
+            replace(selected, unit=stage._TRADING_ENTRY_OWNERS[other].unit), old,
+        )
+    with pytest.raises(RuntimeError, match="ENTRY_READER_UNIT_SCOPE"):
+        stage._entry_reader_unit(replace(selected, local_sources=()), old)
