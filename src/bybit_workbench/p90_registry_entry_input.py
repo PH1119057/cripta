@@ -41,6 +41,8 @@ _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _ENTRY = "operations/connectivity/universal_entry_consumer.py"
 _CREDENTIAL = "registry-reader-password"
+# Versioned candidate unit delivery contract (no secret provisioning).
+ENTRY_READER_CREDENTIAL_DELIVERY = "SYSTEMD_ENCRYPTED_ROLE_V1"
 _MAX_SELECTION_AGE = 5.0
 
 
