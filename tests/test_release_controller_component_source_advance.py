@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import ast
+import base64
 import importlib.util
 import os
+import stat
 import sys
 import time
 from pathlib import Path
@@ -12,6 +14,13 @@ from unittest.mock import Mock
 import pytest
 
 TARGET, TREE, REMOTE, REMOTE_TREE = ("a" * 40, "b" * 40, "c" * 40, "d" * 40)
+
+
+def _test_job_file(fd):
+    info = os.fstat(fd)
+    assert stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid()
+    assert stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+    return info
 
 
 @pytest.fixture
@@ -517,9 +526,11 @@ def test_component_controller_recovery_round_trip_preserves_claim_and_generation
 
 
 def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_terminal(
-    recovery_delta, tmp_path,
+    recovery_delta, tmp_path, monkeypatch,
 ):
-    """Run the controller transition, not only the ledger methods in isolation."""
+    """Run the real gate handoff plus controller transition end to end."""
+    if os.name != "posix":
+        pytest.skip("Linux-only release transport")
     recovery_ns, _, _, _, _ = recovery_delta
     root = Path(__file__).resolve().parents[1]
     job_spec = importlib.util.spec_from_file_location(
@@ -538,6 +549,15 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
     github = importlib.util.module_from_spec(github_spec)
     sys.modules[github_spec.name] = github
     github_spec.loader.exec_module(github)
+
+    gate_spec = importlib.util.spec_from_file_location(
+        "release_controller_gate_actual_transport_regression",
+        root / "operations/infrastructure/release_controller_gate.py",
+    )
+    assert gate_spec is not None and gate_spec.loader is not None
+    gate = importlib.util.module_from_spec(gate_spec)
+    sys.modules[gate_spec.name] = gate
+    gate_spec.loader.exec_module(gate)
 
     raw = component_job.canonical({
         "schema_version": 6, "operation": "PREPARE_SEALED_SUCCESSOR",
@@ -562,7 +582,34 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
     operations = github.OperationLedger(tmp_path / "operations.sqlite3")
     ledger = component_job.ReleaseJobLedger(operations)
     ledger.admit(plan, source=(TARGET, TREE))
-    retained = ledger.claim(plan, reviewed_main=TARGET, raw=raw)
+
+    # Exercise the actual reviewed transport boundary.  A direct call to
+    # _run_reviewed_job would skip the pending -> claimed marker transition.
+    transport_root = tmp_path / "transport"
+    (transport_root / "used").mkdir(parents=True, mode=0o700)
+    transport_root.chmod(0o700)
+    monkeypatch.setattr(gate, "_job_root",
+                        lambda root: os.open(root, os.O_RDONLY | os.O_DIRECTORY))
+    monkeypatch.setattr(gate, "_job_file", lambda fd: _test_job_file(fd))
+    monkeypatch.setattr(gate, "_job_boot_id", lambda: "boot")
+    monkeypatch.setattr(gate.time, "monotonic_ns", lambda: 101)
+    token = base64.urlsafe_b64encode(intent_raw).decode().rstrip("=")
+    envelope = gate._job_envelope(token, 100, "boot")
+    parent = gate._job_root(transport_root)
+    try:
+        gate._job_write(parent, gate._JOB_PENDING, envelope)
+        lock_fd = os.open(gate._JOB_LOCK, os.O_CREAT | os.O_RDWR, 0o600,
+                          dir_fd=parent)
+        try:
+            import fcntl
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert gate.take_job_submission(transport_root) == (intent_raw, key)
+            assert not (transport_root / gate._JOB_PENDING).exists()
+            assert (transport_root / gate._JOB_CLAIMED).exists()
+        finally:
+            os.close(lock_fd)
+    finally:
+        os.close(parent)
 
     controller_path = root / "operations/infrastructure/cripta-release-controller"
     tree = ast.parse(controller_path.read_text())
@@ -603,11 +650,14 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
     component_job.verify_job_budget = lambda *args, **kwargs: None
 
     worker_calls = []
+    retained = None
 
     def worker(_job, current_plan, current_ledger, ordinal, _step, **kwargs):
+        nonlocal retained
         reconcile = kwargs.get("reconcile", False)
         worker_calls.append((ordinal, reconcile))
         if reconcile:
+            assert retained is not None
             assert current_ledger.unresolved_claim_exact(current_plan) == retained
             assert current_ledger.finish(
                 current_plan, retained,
@@ -615,6 +665,9 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
                 receipt_sha256="1" * 64, protected_receipt_verified=True,
             ) == "RUNNING"
             return
+        if ordinal == 0:
+            retained = current_ledger.claim(current_plan, reviewed_main=TARGET, raw=raw)
+            raise RuntimeError("simulated worker response loss")
         activation_raw = current_ledger.next_request(
             current_plan, published_preparation=lambda _item: raw,
         )
@@ -627,15 +680,39 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
         ) == "COMPLETE"
 
     ns["_job_step_worker"] = worker
+    with pytest.raises(RuntimeError, match="response loss"):
+        ns["_run_reviewed_job"](
+            intent_raw, key, target=REMOTE, target_tree=REMOTE_TREE,
+            operations=operations, resume=False,
+        )
+    state, records = ledger.snapshot(plan)
+    assert state == "OUTCOME_UNPROVEN" and records[0].reviewed_main == TARGET
+
+    # The resume path is also entered through release_controller_gate.  The
+    # original claim remains in place until the controller publishes its
+    # protected terminal receipt.
+    parent = gate._job_root(transport_root)
+    try:
+        gate._job_write(parent, gate._JOB_RESUME, envelope)
+    finally:
+        os.close(parent)
+    assert gate.take_job_submission(transport_root) == (intent_raw, key, True)
+    assert not (transport_root / gate._JOB_RESUME).exists()
+    assert (transport_root / gate._JOB_CLAIMED).exists()
+
     result = ns["_run_reviewed_job"](
         intent_raw, key, target=REMOTE, target_tree=REMOTE_TREE,
         operations=operations, resume=True,
     )
     assert result == "COMPLETE"
-    assert worker_calls == [(0, True), (1, False)]
+    assert worker_calls == [(0, False), (0, True), (1, False)]
     assert ledger.component_execution_source(plan) == (REMOTE, REMOTE_TREE)
     assert ledger.snapshot(plan)[1][0].reviewed_main == TARGET
     assert ledger.snapshot(plan)[1][0].receipt_sha256 == "1" * 64
+
+    gate.finish_job_submission(transport_root, key, "COMPLETE")
+    assert gate.job_transport_status(transport_root, key) == "COMPLETE"
+    assert not (transport_root / gate._JOB_CLAIMED).exists()
 
     # A repeated resume sees the terminal receipt and does not call the worker.
     assert ns["_run_reviewed_job"](
