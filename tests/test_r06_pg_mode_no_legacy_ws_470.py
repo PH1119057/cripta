@@ -47,13 +47,15 @@ def test_r06_pg_only_status_reports_shared_market_source(monkeypatch):
         fields = {kw.arg: kw.value for kw in call.keywords}
         assert ast.unparse(fields["fact_source_id"]) == "_SOURCE"
         reason = fields["reason"]
-        key = reason.value if isinstance(reason, ast.Constant) else "terminal"
+        key = reason.value if isinstance(reason, ast.Constant) else "dispatch-retry"
+        if not isinstance(reason, ast.Constant):
+            assert isinstance(reason, ast.Name) and reason.id == "reason"
         assert key not in transitions
         transitions[key] = ast.unparse(fields["state"])
     assert transitions == {
         "R06_SOURCE_EPOCH_RECOVERY_PENDING": "'R06_PG_NO_ORDER_DEGRADED'",
         "R06_PUBLICATION_AGE_WAIT": "'R06_PG_NO_ORDER_DEGRADED'",
-        "R06_DISPATCH_PIN_EXPIRED": "'R06_PG_NO_ORDER_DEGRADED'",
+        "dispatch-retry": "'R06_PG_NO_ORDER_DEGRADED'",
         "R06_CLOSED_REF_TEMPORARILY_UNAVAILABLE": "'DEGRADED_WAITING_CLOSED_REF'",
         "verified PG-only; NO financial Entry/Exit permissions":
             "_published_r06_observer_state(blocked, tuple((b.card.strategy_id for b in bundles)))",
