@@ -706,3 +706,94 @@ def test_peer_baseline_compiles_only_reviewed_predicate(monkeypatch, tmp_path, r
         shadow.attest_gateway_baseline_shadow(
             db, **kwargs, reviewed_promotion_source=current,
         )
+
+
+@pytest.mark.parametrize(("component", "strategy"), [
+    ("ENTRY_MAIN", MAIN_ID), ("ENTRY_SUB", SUB_ID),
+])
+@pytest.mark.parametrize("case", [
+    "ready", "old_cursor", "old_writer", "old_time", "wrong_route", "armed",
+    "wrong_actor", "read_write", "wrong_generation", "pending", "offline",
+    "private_missing", "wrong_checkpoint_writer",
+])
+def test_entry_selected_baseline_is_current_read_only(monkeypatch, component, strategy, case):
+    from datetime import timedelta
+
+    import component_registry_r06_shadow as shadow
+
+    now = datetime(2026, 12, 16, 15, tzinfo=UTC)
+    started = now - timedelta(minutes=1)
+    account = shadow._BASELINE_ROUTES[strategy][2]
+    b = bundle(SUB_ID if case == "wrong_route" and strategy == MAIN_ID else
+               MAIN_ID if case == "wrong_route" else strategy)
+    b.activation = SimpleNamespace(activation_id="activation")
+    binding = SimpleNamespace(strategy_execution_binding_id="binding")
+
+    def route(_db, *, trading_account_id, now):
+        assert trading_account_id == account
+        return b, binding
+
+    monkeypatch.setattr(promotion, "_route_bundle", route)
+    monkeypatch.setattr(promotion, "_r06_checkpoint", lambda *a, **kw: pytest.fail(
+        "legacy checkpoint reached"
+    ))
+
+    class BaselineDB(DB):
+        def execute(self, sql, params=()):
+            if sql == "SELECT current_user, session_user":
+                self.queries.append(sql)
+                return Result([("postgres", "postgres") if case == "wrong_actor"
+                               else ("cripta", "cripta")])
+            if "control.execution_gates" in sql:
+                self.queries.append(sql)
+                return Result([(case == "armed",)])
+            if "p90_r06_financial_promotion_checkpoints" in sql:
+                self.queries.append(sql)
+                assert params[0] == account
+                point = ("0"*32, 1, 0, 1) if case == "old_cursor" else self.row[:4]
+                writer = "0"*40 if case == "old_writer" else ENTRY
+                updated = started - timedelta(seconds=1) if case == "old_time" else now
+                return Result([("activation", "binding", *point, writer,
+                                "DISARMED_BASELINE", updated)])
+            return super().execute(sql, params)
+
+    db = BaselineDB(read_only=case != "read_write",
+                    writer="0"*40 if case == "wrong_checkpoint_writer" else OBSERVER)
+    selected = _entry_online_selection(component, private=(
+        "missing" if case == "private_missing" else "valid"
+    ))
+    if case == "pending":
+        selected = replace(selected, control_plane="DEGRADED_TRANSITION_PENDING")
+    elif case == "offline":
+        selected = replace(selected, database_verified=False)
+
+    args = dict(selected=selected, generation_id="other" if case == "wrong_generation" else G,
+                observed_at=now, started_at=started)
+    if case == "ready":
+        proof = shadow.attest_entry_selected_baseline(db, **args)
+        assert proof["state"] == "ENTRY_DIRECTED_BASELINE_OBSERVED"
+        assert proof["consumer"] == component
+        assert proof["baseline"]["trading_account_id"] == account
+        assert proof["baseline"]["last_publication_id"] == 45
+        assert proof["provider_release"]["source_commit"] == OBSERVER
+        assert proof["activation_authority"] is False and proof["trading_effect"] == "NONE"
+        assert proof["financial_readiness"] == "NOT_CHECKED_HERE"
+    else:
+        reason = {
+            "old_cursor": "DISARMED_BASELINE_NOT_CURRENT",
+            "old_writer": "DISARMED_BASELINE_NOT_CURRENT",
+            "old_time": "BASELINE_NOT_FRESH",
+            "wrong_route": "CHECKPOINT_SCOPE",
+            "armed": "MAINNET_ARMED",
+            "wrong_actor": "SELECTED_ACTOR",
+            "read_write": "SELECTED_ACTOR",
+            "wrong_generation": "SELECTED_GENERATION",
+            "pending": "SELECTED_ONLINE",
+            "offline": "SELECTED_ONLINE",
+            "private_missing": "SELECTED_INPUT",
+            "wrong_checkpoint_writer": "R06_CHECKPOINT_PROVIDER_IDENTITY",
+        }[case]
+        with pytest.raises(RuntimeError, match=reason):
+            shadow.attest_entry_selected_baseline(db, **args)
+    assert all(sql.lstrip().startswith(("SELECT", "SHOW")) for sql in db.queries)
+    assert not any("FOR SHARE" in sql for sql in db.queries)
