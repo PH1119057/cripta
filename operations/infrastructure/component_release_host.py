@@ -3068,7 +3068,9 @@ def _verify_active_registry(
                 reviewed_main, git_bytes, source_check, state_root, backup_root, lock_path, fd,
                 observation_only=True,
             )
-            index, pids = module.selected_readback(plan.index, inventory, writer.receipts)
+            index, pids = module.selected_readback(
+                plan.index, inventory, writer.receipts, observation_only=True,
+            )
             adapter._loaded(index, pids)
             _need(set(pids) == set(stage.registered_component_scope()) and len(pids) == 23
                   and sum(map(len, pids.values())) == 24 and len(plan.resolutions) == 28,
@@ -3390,7 +3392,9 @@ def _commit_lineage_plan(
 
     def physical(index: bytes) -> Any:
         source_check()
-        observed, pids = module.selected_readback(index, collect(), store)
+        observed, pids = module.selected_readback(
+            index, collect(), store, observation_only=True,
+        )
         _need(observed == index, "LINEAGE_PHYSICAL_INDEX")
         adapter._loaded(index, pids)
         source_check()
@@ -3538,7 +3542,9 @@ def _accept_current_component_lineage(
                       and set(plan_admission(prior)) == _LINEAGE_TARGETS,
                       "LINEAGE_PRIOR_SCOPE")
                 inventory = collect()
-                index, pids = module.selected_readback(prior.index, inventory, store)
+                index, pids = module.selected_readback(
+                    prior.index, inventory, store, observation_only=True,
+                )
                 adapter._loaded(index, pids)
                 shadow = module._protected_read(
                     state_root / ("registry-shadow-" + request["shadow_sha256"] + ".json"),

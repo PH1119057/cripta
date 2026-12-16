@@ -2148,3 +2148,23 @@ def test_current_lineage_is_bound_to_the_exact_invocation(monkeypatch, fault):
     else:
         with pytest.raises(backfill.BackfillBlocked, match="SELECTED_LINEAGE"):
             backfill.verify_lineage_invocation(physical, proof)
+
+
+def test_current_lineage_observation_revalidates_after_reboot(monkeypatch):
+    from dataclasses import replace
+
+    import component_release_host as host
+
+    physical = replace(member("ENTRY_OBSERVER"), selection_kind="OBSERVER_INVOCATION_OBSERVED",
+                       selection_journal_sha256="f"*64)
+    process = physical.processes[0]
+    proof = {
+        "component": physical.component,
+        "selection_journal_sha256": physical.selection_journal_sha256,
+        "boot_id": "previous-boot",
+        "process": {"unit": process.unit, "pid": process.pid + 1,
+                    "start_ticks": "previous-ticks", "n_restarts": 4,
+                    "invocation_id": "a"*32},
+    }
+    monkeypatch.setattr(host, "_ctl", lambda *args: "b"*32)
+    backfill.verify_lineage_invocation(physical, proof, observation_only=True)
