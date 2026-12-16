@@ -3171,9 +3171,22 @@ def _ws_file_observation(
           "WS_FILE_OBSERVATION_SCOPE")
     old_technical = old.get("sub_ws_technical")
     new_technical = new.get("sub_ws_technical")
+    # The exact no-latch producer returns only state and release, before
+    # entering any recovery path. Do not require fictional mutation flags
+    # or default missing flags to false for an actual recovery outcome.
+    def unchanged_technical(value: Any) -> bool:
+        if not isinstance(value, dict):
+            return False
+        if value.get("state") == "NO_LATCH":
+            return (set(value) == {"state", "release"}
+                    and value["release"] == baseline.get("release"))
+        return (value.get("state") in ("BLOCKED", "RECOVERED")
+                and all(value.get(key) is False for key in (
+                    "exchange_mutation", "gate_change", "owner_arm_change",
+                )))
+
     _need(isinstance(old_technical, dict) and isinstance(new_technical, dict)
-          and all(new_technical.get(key) is False and old_technical.get(key) is False
-                  for key in ("exchange_mutation", "gate_change", "owner_arm_change"))
+          and unchanged_technical(old_technical) and unchanged_technical(new_technical)
           and new_technical.get("state") == old_technical.get("state")
           and new_technical.get("reason") == old_technical.get("reason")
           and isinstance(baseline.get("journal_sha256"), str)

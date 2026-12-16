@@ -5147,10 +5147,13 @@ def _ws_file_status(technical_state, ttl):
     evidence = {
         "status": "OBSERVE_ONLY", "release": release,
         "units": {str(i): {"dispatch": False} for i in range(10)},
-        "sub_ws_technical": {
-            "state": technical_state, "reason": "UNCHANGED",
-            "exchange_mutation": False, "gate_change": False, "owner_arm_change": False,
-        },
+        "sub_ws_technical": (
+            {"state": "NO_LATCH", "release": release} if technical_state == "NO_LATCH"
+            else {
+                "state": technical_state, "reason": "UNCHANGED",
+                "exchange_mutation": False, "gate_change": False, "owner_arm_change": False,
+            }
+        ),
     }
     if ttl is not None:
         evidence["technical_heartbeat_max_age_seconds"] = ttl
@@ -5168,6 +5171,38 @@ def test_ws_file_observes_same_technical_state_without_claiming_recovery(state, 
                                       previous=0) == row["file_mtime_ms"]
     row["journal_sha256"] = "c" * 64
     with pytest.raises(RuntimeError, match="WS_FILE_OBSERVATION_DRIFT"):
+        stage._ws_file_observation(row, baseline, started=stage.time.time() - 1, previous=0)
+
+
+@pytest.mark.parametrize("defect", [
+    "missing_release", "wrong_release", "extra_field", "mutation", "state_changed",
+    "blocked_missing_flag", "recovered_missing_flag", "baseline_wrong_release", "dispatch",
+])
+def test_ws_file_observation_rejects_invalid_no_latch_or_recovery(defect):
+    state = ("BLOCKED" if defect == "blocked_missing_flag"
+             else "RECOVERED" if defect == "recovered_missing_flag" else "NO_LATCH")
+    baseline = _ws_file_status(state, 60)
+    row = json.loads(json.dumps(baseline))
+    technical = row["evidence"]["sub_ws_technical"]
+    if defect == "missing_release":
+        del technical["release"]
+    elif defect == "wrong_release":
+        technical["release"] = "a" * 40
+    elif defect == "extra_field":
+        technical["owner_arm_change"] = False
+    elif defect == "mutation":
+        technical["exchange_mutation"] = True
+    elif defect == "state_changed":
+        row["evidence"]["sub_ws_technical"] = _ws_file_status(
+            "BLOCKED", 60,
+        )["evidence"]["sub_ws_technical"]
+    elif defect in ("blocked_missing_flag", "recovered_missing_flag"):
+        del technical["gate_change"]
+    elif defect == "baseline_wrong_release":
+        baseline["evidence"]["sub_ws_technical"]["release"] = "a" * 40
+    else:
+        row["evidence"]["units"]["0"]["dispatch"] = True
+    with pytest.raises(RuntimeError, match="WS_FILE_OBSERVATION_DRIFT|SUCCESSOR_OBSERVATION_DISPATCH"):
         stage._ws_file_observation(row, baseline, started=stage.time.time() - 1, previous=0)
 
 

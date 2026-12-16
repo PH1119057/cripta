@@ -2825,12 +2825,12 @@ def test_controller_accepts_initial_registry_terminal_result():
     assert '"COMPONENT_REGISTRY_INITIAL_ACCEPTED"' in controller
 
 
-def test_active_registry_readback_is_the_current_reviewed_selector():
+def test_full_registry_shadow_is_the_current_reviewed_selector():
     request = (Path(__file__).resolve().parents[1] /
                "operations/infrastructure/component_release_request.json")
     assert json.loads(request.read_bytes()) == {
         "schema_version": 6,
-        "operation": "VERIFY_ACTIVE_COMPONENT_REGISTRY",
+        "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW",
     }
 
 
