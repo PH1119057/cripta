@@ -818,6 +818,10 @@ _ENTRY_READER_ROLES = {
     "ENTRY_MAIN": "cripta_registry_entry_main",
     "ENTRY_SUB": "cripta_registry_entry_sub",
 }
+_ENTRY_READER_CREDENTIAL_PATHS = {
+    "ENTRY_MAIN": "/etc/cripta/credentials/registry-entry-main.cred",
+    "ENTRY_SUB": "/etc/cripta/credentials/registry-entry-sub.cred",
+}
 _TRADING_ENTRY_OWNERS = {
     "ENTRY_MAIN": BindingOwner(
         "ENTRY_MAIN", "cripta-universal-entry-consumer.service", "entry_main",
@@ -1055,7 +1059,7 @@ def _entry_reader_unit(owner: BindingOwner, binding: bytes) -> bytes:
         binding,
     ), "ENTRY_READER_UNIT_CREDENTIAL_DRIFT")
     line = ("LoadCredentialEncrypted=registry-reader-password:"
-            + _ENTRY_READER_ROLES[owner.component] + "\n").encode("ascii")
+            + _ENTRY_READER_CREDENTIAL_PATHS[owner.component] + "\n").encode("ascii")
     return binding.replace(b"[Service]\n", b"[Service]\n" + line, 1)
 
 
@@ -1087,7 +1091,6 @@ def _entry_registry_preflight(
     owner = _TRADING_ENTRY_OWNERS[component]
     root = _COMPONENTS / owner.root_name / "releases" / candidate["source_commit"]
     dependency = _COMPONENTS / "dependencies" / candidate["dependency_closure_digest"]
-    role = _ENTRY_READER_ROLES[component]
     unit = "cripta-entry-registry-preflight-" + component.removeprefix("ENTRY_").lower()
     payload = dep.canonical({"candidate": candidate, "prior": prior,
                              "generation_id": generation_id}).decode("ascii")
@@ -1138,7 +1141,8 @@ print('ENTRY_REGISTRY_AUTH_PREFLIGHT=PASS')
         "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
         "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
         "--property=RestrictAddressFamilies=AF_UNIX", "--property=TimeoutStartSec=25",
-        "--property=LoadCredentialEncrypted=registry-reader-password:" + role,
+        "--property=LoadCredentialEncrypted=registry-reader-password:"
+        + _ENTRY_READER_CREDENTIAL_PATHS[component],
         "/usr/bin/env", "CRIPTA_RELEASE_COMMIT=" + candidate["source_commit"],
         "PYTHONPATH=" + str(root / "src") + ":" + str(dependency / "usr/lib/python3.12/site-packages"),
         str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", program, payload,

@@ -5652,8 +5652,10 @@ def test_entry_reader_unit_uses_only_exact_component_delivery(component):
         "src/bybit_workbench/__init__.py", stage._ENTRY_READER_SOURCE,
     ), entry_reader_delivery=True)
     unit = stage.owner_binding(selected, template, root, dep)
-    role = stage._ENTRY_READER_ROLES[component]
-    directive = ("LoadCredentialEncrypted=registry-reader-password:" + role + "\n").encode()
+    directive = (
+        "LoadCredentialEncrypted=registry-reader-password:"
+        + stage._ENTRY_READER_CREDENTIAL_PATHS[component] + "\n"
+    ).encode()
     assert unit.count(directive) == 1
     assert unit.replace(directive, b"") == old
     other = "ENTRY_MAIN" if component == "ENTRY_SUB" else "ENTRY_SUB"
@@ -5719,7 +5721,7 @@ def test_entry_registry_preflight_fails_closed_before_switch(monkeypatch, compon
     assert "--property=RestrictAddressFamilies=AF_UNIX" in command
     assert (
         "--property=LoadCredentialEncrypted=registry-reader-password:"
-        + stage._ENTRY_READER_ROLES[component]
+        + stage._ENTRY_READER_CREDENTIAL_PATHS[component]
         in command
     )
     assert kwargs["timeout"] == 35 and kwargs["capture_output"] is True
