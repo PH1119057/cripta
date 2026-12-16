@@ -1,6 +1,6 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.42 · 2026-12-15
+**Версия:** 2.43 · 2026-12-16
 **Статус:** routed canonical process contract
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
@@ -3455,6 +3455,44 @@ permission, gate или Exchange mutation. При фактически откр�
 ### 51.5 Tests and release
 
 Required before first production use: allowlist/argument-injection tests; dependency/cycle tests; inactive->start->behavior-ready; active/no-restart; failed/wrong-release/unknown/missing -> BLOCKED; permission denial without escalation; duplicate/concurrent IDs; browser refresh/disconnect; coordinator crash/stale operation recovery; multiple TradingAccounts; existing exposure + preserved Exit; degraded DISARM; no automatic OWNER authorization or fresh OWNER ARM except the exact temporary delegated rail in §51.4.1. Technical resume of an already owner-authorized exact scope is a separate §53 contract and is not implemented by this Service Start Broker. Full quality + disposable PostgreSQL + lifecycle CI must pass. Install uses the verified release process; deploy does not arm. Production verification distinguishes service liveness from behavior and records exact release composition.
+
+### 51.6 Persistent boot admission for the two accepted SUB evidence services — OWNER DECISION 2026-12-16 (#865)
+
+Owner explicitly requests automatic startup of the already accepted account-local
+Lifecycle and Position observation instances after OS reboot. This is a
+deployment configuration correction, not activation of arbitrary account
+templates, an additional trading owner, or a change to the generic broker.
+
+Exact scope: `ACCOUNT_LIFECYCLE_SUB` and `ACCOUNT_POSITION_SUB`, respectively
+`cripta-lifecycle-account@ta-853ac5fcd58185697396d33cd57459fa.service` and
+`cripta-account-position@ta-853ac5fcd58185697396d33cd57459fa.service`.
+Keep their reviewed installed unit fragments and sealed component payloads
+unchanged, including the generic templates' intentional lack of [Install].
+Persist only the two exact instance wants edges from `multi-user.target`.
+Do not enable every template instance, alter credential routing, change
+account/Strategy/financial gates, or replace either MAIN supervisor.
+
+Existing OS deployment owner (root) may create those two exact systemd boot
+links via reviewed fixed `systemctl add-wants multi-user.target <exact-instance>`
+operations after §13.1, §19.1–19.5, exact installed release/account/credential
+scope, current state, prior link/target backup and rollback preflight. No new
+generic sudo capability. No policy widening or reuse of another actor on denial.
+Record prior links (including proven absence); rollback only the links created
+by this operation, preserving pre-existing dependencies. Do not stop active
+services for boot configuration. For currently inactive instances use the
+existing admitted scoped start rail and verify actual signed/account-local
+status, fresh observation, no financial effect and preservation of MAIN,
+Private Runtime, Observer and Exit. Any failed start or unknown outcome must
+be reconciled under §19.6 before further mutation. Persist the two exact boot
+edges as part of future scoped release preservation; do not silently remove
+them on successor/rollback of unchanged account scope.
+
+Technical acceptance: exact systemd unit and dependency readback, fresh
+account-local evidence for both instances, unchanged neighbors and unchanged
+financial authorization. Actual automatic start on the next natural reboot
+is a separate runtime behavior proof; do not schedule an extra reboot merely
+for this test. The boot dependency is not PREARM, OWNER ARM or proof of live
+trading readiness. All §51.4–51.5 safety and account isolation checks remain.
 
 ## 52. Surgical Change Rule и защита Stable Control Core — OWNER DECISION 2026-11-04 (Issue #413)
 
