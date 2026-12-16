@@ -160,3 +160,98 @@ def test_active_plan_rejects_extra_fields_and_foreign_reply():
     foreign["generation_id"] = "foreign"
     with pytest.raises(RegistryWriteBlocked, match="ACTIVE_PLAN_DRIFT"):
         RegistryPeer(lambda raw: serve_request(raw, backend)).active_plan(canonical(foreign))
+
+
+def transitional_plan():
+    from bybit_workbench.component_compatibility_registry import (
+        ContractRange,
+        ContractVersion,
+        ProvidedContract,
+        RequiredContract,
+    )
+
+    consumer = ComponentRelease("consumer", "v1", "a"*40, "b"*64, "c"*64)
+    provider = ComponentRelease("provider", "v1", "d"*40, "e"*64, "f"*64)
+    v = ContractVersion.parse("1.0.0")
+    admission = {
+        "status": "TRANSITIONAL_ACCEPTED",
+        "lineage": "TRANSITIONAL_UNVERIFIED",
+        "reason": "HISTORICAL_PROCESS_LINEAGE_UNAVAILABLE",
+        "checked": ["current_artifact_digest"],
+        "skipped": ["historical_pid_start_time"],
+        "allowed_lanes": [],
+        "closure_event": "NEXT_COMPONENT_RELEASE_OR_FULL_ACCEPTANCE",
+    }
+    return build_plan(
+        generation_id="g1", previous_generation=None,
+        selected=tuple(ActiveSelection("g1", r, "g1", r) for r in (consumer, provider)),
+        provided=(ProvidedContract("provider", "v1", "facts", v, "1"*64),),
+        required=(RequiredContract("consumer", "v1", "input", "provider", "facts",
+                                   ContractRange(v, ContractVersion.parse("2.0.0")), "1"*64),),
+        installed_at={r.component_id: datetime(2026, 12, 5, tzinfo=UTC)
+                      for r in (consumer, provider)},
+        admission={"provider": admission},
+    )
+
+
+def test_transitional_plan_full_peer_roundtrip():
+    candidate = transitional_plan()
+    backend = Backend()
+    backend.active_plan = lambda expected: candidate
+    client = RegistryPeer(lambda raw: serve_request(raw, backend))
+    assert decode_plan(receipts.parse(canonical(wire_plan(candidate)))) == candidate
+    assert client.prepare(candidate, None) == "PREPARED"
+    client.verify_candidate(candidate, None)
+    client.activate(candidate, None)
+    assert client.active_plan(candidate.index) == candidate
+    assert backend.calls == [
+        ("prepare", candidate, None), ("verify", candidate, None),
+        ("activate", candidate, None),
+    ]
+
+
+@pytest.mark.parametrize("fault", ["drop", "scope", "lane", "reason", "type", "extra"])
+def test_transitional_peer_rejects_admission_drift_before_db(fault):
+    backend = Backend()
+    value = copy.deepcopy(wire_plan(transitional_plan()))
+    if fault == "drop":
+        del value["admission"]
+    elif fault == "scope":
+        value["admission"]["foreign"] = value["admission"].pop("provider")
+    elif fault == "lane":
+        value["admission"]["provider"]["allowed_lanes"] = ["input"]
+    elif fault == "reason":
+        value["admission"]["provider"]["reason"] = "invented"
+    elif fault == "type":
+        value["admission"]["provider"] = []
+    else:
+        value["admission"]["provider"]["unreviewed"] = True
+    with pytest.raises(RegistryWriteBlocked):
+        serve_request(canonical({
+            "schema": 1, "op": "PREPARE", "plan": value, "previous_index": None,
+        }), backend)
+    assert backend.calls == []
+
+
+def test_successor_retains_unaffected_transitional_admission():
+    from dataclasses import replace
+
+    from bybit_workbench.component_compatibility_registry import (
+        ResolutionState,
+        resolve_receipt_input,
+    )
+
+    prior = transitional_plan()
+    _, requirements = writer.contracts_from_rows(prior.contracts)
+    old = requirements[0]
+    candidate = ComponentRelease("consumer", "v2", "1"*40, "2"*64, "3"*64)
+    required = replace(old, release_id=candidate.release_id)
+    successor = writer.build_successor_plan(
+        prior=prior, generation_id="g2", candidate=candidate,
+        provided=(), required=(required,), installed_at=datetime(2026, 12, 6, tzinfo=UTC),
+    )
+    assert writer.plan_admission(successor) == writer.plan_admission(prior)
+    body = receipts.parse(dict(successor.receipts)["consumer"])
+    decision = resolve_receipt_input(receipt=body, consumer=candidate, requirement=required)
+    assert decision.state == ResolutionState.BLOCKED_INPUT_CONTRACT
+    assert decision.reason == "PROVIDER_TRANSITIONAL_ADMISSION"
