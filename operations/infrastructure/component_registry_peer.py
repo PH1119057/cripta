@@ -32,6 +32,7 @@ from component_registry_writer import (
     RegistryPlan,
     RegistryWriteBlocked,
     build_plan,
+    plan_admission,
 )
 
 _MODULES = (
@@ -69,6 +70,7 @@ def wire_plan(plan: RegistryPlan) -> dict[str, Any]:
         "contracts": [list(row) for row in plan.contracts],
         "installed_at": {row[0]: row[2].isoformat() for row in plan.members},
         "index": parse(plan.index),
+        **({"admission": admission} if (admission := plan_admission(plan)) else {}),
     }
 
 
@@ -76,8 +78,11 @@ def decode_plan(value: object) -> RegistryPlan:
     """Recompute every derived resolution, manifest and receipt digest."""
     _need(isinstance(value, dict), "PLAN_FORMAT")
     assert isinstance(value, dict)
-    _need(set(value) == {"generation_id", "previous_generation", "rollback_of",
-                         "releases", "contracts", "installed_at", "index"}
+    keys = {"generation_id", "previous_generation", "rollback_of",
+            "releases", "contracts", "installed_at", "index"}
+    _need((set(value) == keys or set(value) == keys | {"admission"})
+          and isinstance(value.get("admission", {}), dict)
+          and all(isinstance(v, dict) for v in value.get("admission", {}).values())
           and _generation(value["generation_id"])
           and all(value[k] is None or _generation(value[k])
                   for k in ("previous_generation", "rollback_of"))
@@ -112,6 +117,7 @@ def decode_plan(value: object) -> RegistryPlan:
             selected=tuple(ActiveSelection(generation, r, generation, r) for r in releases),
             provided=tuple(provided), required=tuple(required),
             installed_at={k: datetime.fromisoformat(v) for k, v in value["installed_at"].items()},
+            admission=value.get("admission"),
         )
     except (TypeError, ValueError, KeyError, AttributeError) as exc:
         raise RegistryWriteBlocked("COMPONENT_REGISTRY_PEER_PLAN_FORMAT") from exc

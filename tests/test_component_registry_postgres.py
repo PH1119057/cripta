@@ -269,7 +269,7 @@ def test_committed_generation_cannot_be_left_without_active_graph(admin):
         admin.commit()
 
 
-def registry_plan(generation, previous=None, revision="a", rollback_of=None):
+def registry_plan(generation, previous=None, revision="a", rollback_of=None, admission=None):
     import importlib
     from datetime import UTC, datetime
 
@@ -296,6 +296,7 @@ def registry_plan(generation, previous=None, revision="a", rollback_of=None):
                                    ContractRange(first, end), "1"*64),),
         installed_at={r.component_id: datetime(2026, 12, 5, tzinfo=UTC)
                       for r in (provider, consumer)},
+        admission=admission,
     )
 
 
@@ -1940,3 +1941,63 @@ def test_registry_reverse_rejects_external_dependencies_actual_pg(admin):
         admin.execute(_registry_migration_body(reverse=True), prepare=False)
     assert _registry_schema_and_roles(admin) == (True, 2)
     assert admin.execute("SELECT * FROM public.registry_rollback_guard").fetchall() == []
+
+
+def test_transitional_registry_peer_prepare_activate_readback_and_rollback(registry_writer):
+    from component_registry_peer import RegistryPeer, serve_request
+    from component_registry_receipts import parse
+    from component_registry_writer import (
+        RegistryWriteBlocked,
+        contracts_from_rows,
+        plan_admission,
+    )
+
+    from bybit_workbench.component_compatibility_registry import (
+        ComponentRelease,
+        ResolutionState,
+        resolve_receipt_input,
+    )
+
+    writer = registry_writer
+    database = writer.database
+    writer.database = RegistryPeer(lambda raw: serve_request(raw, database))
+    admission = {"provider": {
+        "status": "TRANSITIONAL_ACCEPTED",
+        "lineage": "TRANSITIONAL_UNVERIFIED",
+        "reason": "HISTORICAL_PROCESS_LINEAGE_UNAVAILABLE",
+        "checked": ["current_artifact_digest"],
+        "skipped": ["historical_pid_start_time"],
+        "allowed_lanes": [],
+        "closure_event": "NEXT_COMPONENT_RELEASE_OR_FULL_ACCEPTANCE",
+    }}
+    first = registry_plan("transitional-g1", admission=admission)
+    assert writer.prepare(first) == "PREPARED"
+    assert writer.prepare(first) == "ALREADY_PREPARED"
+    writer.begin_activation(first)
+    assert writer.activate(first, verified_physical_index=first.index) == "ACTIVATED"
+    assert writer.selected_plan() == first
+    assert plan_admission(writer.selected_plan()) == admission
+    _, required = contracts_from_rows(first.contracts)
+    consumer = ComponentRelease(*next(row[:5] for row in first.releases if row[0] == "consumer"))
+    decision = resolve_receipt_input(
+        receipt=parse(dict(first.receipts)["consumer"]), consumer=consumer,
+        requirement=required[0],
+    )
+    assert decision.state == ResolutionState.BLOCKED_INPUT_CONTRACT
+    assert decision.reason == "PROVIDER_TRANSITIONAL_ADMISSION"
+    second = registry_plan("transitional-g2", "transitional-g1", "c")
+    writer.prepare(second)
+    writer.begin_activation(second)
+    assert writer.activate(second, verified_physical_index=second.index) == "ACTIVATED"
+    # Rollback to historical physical identity must also restore its restrictions.
+    wrong = registry_plan("transitional-wrong", "transitional-g2", "a",
+                          rollback_of="transitional-g2")
+    with pytest.raises(RegistryWriteBlocked, match="ROLLBACK_ADMISSION_DRIFT"):
+        writer.prepare(wrong)
+    rollback = registry_plan("transitional-g3", "transitional-g2", "a",
+                             rollback_of="transitional-g2", admission=admission)
+    writer.prepare(rollback)
+    writer.begin_activation(rollback)
+    assert writer.activate(rollback, verified_physical_index=rollback.index) == "ACTIVATED"
+    assert writer.selected_plan() == rollback
+    assert plan_admission(writer.selected_plan()) == admission
