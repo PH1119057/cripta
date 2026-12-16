@@ -6,10 +6,12 @@ import hashlib
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 from bybit_workbench.component_compatibility_registry import ComponentRelease
 if TYPE_CHECKING:
+    from bybit_workbench.component_registry_runtime import RuntimeSelection
     from bybit_workbench.p90_r06_directed_input import DirectedCheckpointInput
 
 # Fixed historical route IDs for initial receipt verification; the live reader
@@ -524,3 +526,79 @@ def verify_baseline_shadow(
                        == ("READY" if ready else _BASELINE_NOT_CURRENT), "READINESS_PARITY")
         seen.add(key)
     _baseline_need(seen == scope, "COVERAGE")
+
+
+def attest_entry_selected_baseline(
+    connection: Any, *, selected: RuntimeSelection, generation_id: str,
+    observed_at: datetime, started_at: datetime,
+) -> dict[str, Any]:
+    """Read-only stage 7 proof after selection, distinct from mechanical liveness.
+
+    Caller must supply the actual authenticated, current consumer selection
+    and independently verify the loaded invocation and neighbor preservation.
+    Never use this predicate during a pending mechanical cutover, as an ARM
+    decision, or to repair the baseline by writing it from the controller.
+    """
+    from bybit_workbench.component_compatibility_registry import ResolutionState
+    from bybit_workbench.p90_component_contracts import declared_requirements
+    from bybit_workbench.p90_r06_directed_input import (
+        DirectedCheckpointInput,
+        read_directed_checkpoint,
+    )
+    from bybit_workbench.universal_entry import r06_financial_promotion as promotion
+
+    _baseline_need(
+        connection.execute("SHOW transaction_isolation").fetchone() == ("repeatable read",)
+        and connection.execute("SHOW transaction_read_only").fetchone() == ("on",)
+        and connection.execute("SELECT current_user, session_user").fetchone()
+        == ("cripta", "cripta"), "ENTRY_SELECTED_ACTOR",
+    )
+    _baseline_need(
+        observed_at.utcoffset() is not None and started_at.utcoffset() is not None
+        and started_at <= observed_at, "ENTRY_SELECTED_CLOCK",
+    )
+    _baseline_need(selected.database_verified
+                   and selected.control_plane == "VERIFIED_DB_SELECTION",
+                   "ENTRY_SELECTED_ONLINE")
+    consumer = selected.release
+    routes = [(strategy, route[2]) for strategy, route in _BASELINE_ROUTES.items()
+              if route[0] == consumer.component_id]
+    _baseline_need(len(routes) == 1, "ENTRY_SELECTED_SCOPE")
+    strategy, account = routes[0]
+    _baseline_need(selected.receipt().get("generation_id") == generation_id,
+                   "ENTRY_SELECTED_GENERATION")
+    requirements = declared_requirements(consumer)
+    _baseline_need(len(requirements) == 2, "ENTRY_SELECTED_REQUIREMENTS")
+    for required in requirements:
+        decision = selected.resolve(required)
+        _baseline_need(decision.state == ResolutionState.COMPATIBLE
+                       and decision.provider is not None
+                       and decision.generation_id == generation_id,
+                       "ENTRY_SELECTED_INPUT")
+    directed = DirectedCheckpointInput.from_online_selection(selected)
+    provider = directed.provider(strategy_id=strategy, gateway=False)
+    _baseline_need(not promotion._gate_enabled(connection), "ENTRY_SELECTED_MAINNET_ARMED")
+
+    def checkpoint(db: Any, *, bundle: Any, loaded_release_commit: str,
+                   lock: bool) -> tuple[str, int, int, int]:
+        _baseline_need(db is connection and not lock and bundle.card.strategy_id == strategy
+                       and loaded_release_commit == consumer.source_commit,
+                       "ENTRY_SELECTED_CHECKPOINT_SCOPE")
+        return read_directed_checkpoint(db, bundle=bundle, directed=directed, lock=False)
+
+    proof = promotion.require_disarmed_baseline(
+        connection, trading_account_id=account, loaded_release_commit=consumer.source_commit,
+        now=observed_at, checkpoint_reader=checkpoint,
+    )
+    _baseline_need(proof["trading_account_id"] == account and proof["strategy_id"] == strategy,
+                   "ENTRY_SELECTED_ROUTE")
+    updated = datetime.fromisoformat(str(proof["updated_at"]))
+    _baseline_need(updated.utcoffset() is not None and started_at <= updated <= observed_at,
+                   "ENTRY_SELECTED_BASELINE_NOT_FRESH")
+    return {
+        "state": "ENTRY_DIRECTED_BASELINE_OBSERVED", "generation_id": generation_id,
+        "consumer": consumer.component_id, "consumer_release": asdict(consumer),
+        "provider_release": asdict(provider), "baseline": proof,
+        "observed_at": observed_at.isoformat(), "activation_authority": False,
+        "trading_effect": "NONE", "financial_readiness": "NOT_CHECKED_HERE",
+    }
