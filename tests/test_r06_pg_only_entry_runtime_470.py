@@ -998,7 +998,9 @@ def test_stale_locked_source_rolls_back_and_retries_new_pin_in_same_worker(monke
     monkeypatch.setattr(mod, "_engines", new_engines)
     monkeypatch.setattr(mod, "_has_durable_decision_checkpoint", lambda *_args: True)
     monkeypatch.setattr(mod, "_one_pin", one_pin)
-    monkeypatch.setattr(mod, "_checkpoints", lambda *_args, **_kw: ((None, None, None, loaded),))
+    monkeypatch.setattr(
+        mod, "_checkpoints", lambda *_args, **_kw: ((None, None, None, loaded),),
+    )
     monkeypatch.setattr(mod, "_process_publication", process)
     monkeypatch.setattr(
         mod, "_require_no_exposure_or_requests",
@@ -1013,7 +1015,9 @@ def test_stale_locked_source_rolls_back_and_retries_new_pin_in_same_worker(monke
     assert rollbacks == ["both-scopes"]
     assert [row[0] for row in calls] == [44, 45, 46]
     assert calls[0][1] is calls[1][1] and calls[2][1] is not calls[1][1]
-    degraded = [row for row in statuses if row["reason"] == "R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT"]
+    degraded = [
+        row for row in statuses if row["reason"] == "R06_DISPATCH_SOURCE_TIMESTAMP_NOT_CURRENT"
+    ]
     assert len(degraded) == 1
     assert degraded[0]["state"] == "R06_PG_NO_ORDER_DEGRADED"
     assert degraded[0]["sensor_status"]["last_accepted_publication_id"] == 44
