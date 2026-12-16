@@ -141,7 +141,7 @@ def test_guard_does_not_extend_to_unrelated_lanes():
         frozenset({("ENTRY_MAIN", "private-account"), ("EXIT", "market-quote")}),
     )
 
-def test_directed_exit_scope_is_exact_release_not_mixed_hashes():
+def test_directed_exit_scope_is_exact_published_release_not_mixed_hashes():
     legacy = shadow.source_blobs("EXIT", shadow._PROVIDER)
     directed = shadow.source_blobs(
         "EXIT", shadow._PROVIDER, source_commit=shadow._EXIT_DIRECTED_COMMIT,
@@ -153,6 +153,10 @@ def test_directed_exit_scope_is_exact_release_not_mixed_hashes():
         ("EXIT", path) for path in shadow._EXIT_DIRECTED_FILES
     }
     assert shadow.source_blobs("EXIT", shadow._PROVIDER, source_commit="f"*40) == legacy
+    assert shadow.source_blobs(
+        "EXIT", shadow._PROVIDER,
+        source_commit="5804a2c389fa7af7a6042ecdb50b39b29acc7261",
+    ) == legacy
     assert shadow.source_blobs(
         "GATEWAY", shadow._PROVIDER, source_commit=shadow._EXIT_DIRECTED_COMMIT,
     ) == shadow.source_blobs("GATEWAY", shadow._PROVIDER)
