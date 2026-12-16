@@ -2104,7 +2104,9 @@ def test_same_artifact_lineage_transaction_reconciles_without_actuator(
     assert plan.releases == prior.releases and plan.contracts == prior.contracts
     assert plan.resolutions == prior.resolutions
     module = SimpleNamespace(
-        selected_readback=lambda index, inventory, receipts: (index, {component: (123,)}),
+        selected_readback=lambda index, inventory, receipts, **_kwargs: (
+            index, {component: (123,)},
+        ),
         verify_lineage_invocation=Mock(),
     )
     adapter = SimpleNamespace(

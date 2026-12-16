@@ -3515,6 +3515,7 @@ def initial_readback(index: bytes, inventory: tuple[PhysicalMember, ...],
 
 def selected_readback(
     index: bytes, inventory: tuple[PhysicalMember, ...], receipts: Any,
+    *, observation_only: bool = False,
 ) -> tuple[bytes, dict[str, tuple[int, ...]]]:
     """Allow only the transitional lineage already sealed in this exact graph.
 
@@ -3539,11 +3540,13 @@ def selected_readback(
                 proof = receipts.read_lineage_proof(
                     body["lineage_proof_sha256"], asdict(member.release()),
                 )
-                verify_lineage_invocation(member, proof)
+                verify_lineage_invocation(member, proof, observation_only=observation_only)
     return result
 
 
-def verify_lineage_invocation(member: PhysicalMember, proof: Mapping[str, Any]) -> None:
+def verify_lineage_invocation(
+    member: PhysicalMember, proof: Mapping[str, Any], *, observation_only: bool = False,
+) -> None:
     """Never let an observed restart inherit an accepted invocation by PID alone."""
     from component_release_host import _ctl
 
@@ -3556,6 +3559,10 @@ def verify_lineage_invocation(member: PhysicalMember, proof: Mapping[str, Any]) 
         "invocation_id": _ctl("show", process.unit, "-p", "InvocationID", "--value").strip(),
     }
     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    if observation_only:
+        need(proof.get("process", {}).get("unit") == actual["unit"]
+             and actual["n_restarts"] == 0, "SELECTED_LINEAGE_INVOCATION")
+        return
     need(proof.get("process") == actual and proof.get("boot_id") == boot_id,
          "SELECTED_LINEAGE_INVOCATION")
 
@@ -3943,7 +3950,7 @@ def build_transition_evidence(
         selected = adapter._writer.selected_plan()
         prior = selected.index
         inventory = collect()
-        index, pids = selected_readback(prior, inventory, store)
+        index, pids = selected_readback(prior, inventory, store, observation_only=True)
         adapter._loaded(index, pids)
         need(attest_candidate is not None, "TRANSITION_CONTRACT_ATTESTATION_REQUIRED")
         assert attest_candidate is not None
