@@ -645,7 +645,10 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
             + "\nExecMainStartTimestampMonotonic=1"
         ),
     )
-    component_job.admit_verified_job = lambda *args, **kwargs: (plan, None)
+    def admit_verified_job(*_args, **_kwargs):
+        return plan, ledger.admit(plan, source=(TARGET, TREE))
+
+    component_job.admit_verified_job = admit_verified_job
     component_job.verify_job_budget = lambda *args, **kwargs: None
 
     worker_calls = []
