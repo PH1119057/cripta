@@ -632,9 +632,10 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
         "ControllerError": RuntimeError,
     }
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(controller_path), "exec"), ns)
+    current_source = {"main": TARGET, "tree": TREE}
     ns.update(
-        _source_state=lambda: (REMOTE, True),
-        current_main=lambda: (REMOTE, REMOTE_TREE),
+        _source_state=lambda: (current_source["main"], True),
+        current_main=lambda: (current_source["main"], current_source["tree"]),
         _job_resume_source=lambda _pinned, _tree: (REMOTE, REMOTE_TREE),
         _load_reviewed_job=lambda _target, _target_tree: component_job,
         _check_pinned_component_source=lambda *_args, **_kwargs: None,
@@ -684,11 +685,12 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
     ns["_job_step_worker"] = worker
     with pytest.raises(RuntimeError, match="response loss"):
         ns["_run_reviewed_job"](
-            intent_raw, key, target=REMOTE, target_tree=REMOTE_TREE,
+            intent_raw, key, target=TARGET, target_tree=TREE,
             operations=operations, resume=False,
         )
     state, records = ledger.snapshot(plan)
     assert state == "OUTCOME_UNPROVEN" and records[0].reviewed_main == TARGET
+    current_source.update(main=REMOTE, tree=REMOTE_TREE)
 
     # The resume path is also entered through release_controller_gate.  The
     # original claim remains in place until the controller publishes its
