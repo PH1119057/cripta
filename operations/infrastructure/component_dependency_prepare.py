@@ -1059,6 +1059,101 @@ def _entry_reader_unit(owner: BindingOwner, binding: bytes) -> bytes:
     return binding.replace(b"[Service]\n", b"[Service]\n" + line, 1)
 
 
+def _entry_registry_preflight(
+    *, candidate: dict[str, str], prior: dict[str, str], generation_id: str,
+) -> None:
+    """Prove actual scoped SCRAM and candidate identity before the registry fence.
+
+    The same named encrypted credential delivery is exercised in a fixed
+    disposable unit. No secret is passed through argv, stdout or controller
+    environment. No baseline writes, service switch or activation authority.
+    """
+    fields = {"component_id", "release_id", "source_commit", "artifact_digest",
+              "dependency_closure_digest"}
+    _need(set(candidate) == set(prior) == fields
+          and candidate["component_id"] == prior["component_id"]
+          and candidate["component_id"] in _ENTRY_READER_ROLES
+          and candidate["dependency_closure_digest"] == prior["dependency_closure_digest"]
+          and candidate["source_commit"] != prior["source_commit"]
+          and isinstance(generation_id, str)
+          and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", generation_id) is not None,
+          "ENTRY_PREFLIGHT_SCOPE")
+    for release in (prior, candidate):
+        _need(re.fullmatch(r"[a-f0-9]{40}", release["source_commit"]) is not None
+              and all(re.fullmatch(r"[a-f0-9]{64}", release[key]) is not None
+                      for key in ("artifact_digest", "dependency_closure_digest")),
+              "ENTRY_PREFLIGHT_IDENTITY")
+    component = candidate["component_id"]
+    owner = _TRADING_ENTRY_OWNERS[component]
+    root = _COMPONENTS / owner.root_name / "releases" / candidate["source_commit"]
+    dependency = _COMPONENTS / "dependencies" / candidate["dependency_closure_digest"]
+    role = _ENTRY_READER_ROLES[component]
+    unit = "cripta-entry-registry-preflight-" + component.removeprefix("ENTRY_").lower()
+    payload = dep.canonical({"candidate": candidate, "prior": prior,
+                             "generation_id": generation_id}).decode("ascii")
+    # Read only the *current* selected member via the actual independently
+    # authenticated role. A candidate cannot read a future selection as if
+    # it were already active. Endpoint rehearsal is a separate required gate.
+    program = """
+import grp,json,sys
+from pathlib import Path
+import psycopg
+from bybit_workbench.component_compatibility_registry import ComponentRelease, ResolutionState
+from bybit_workbench.component_registry_runtime import RuntimeReceiptReader
+from bybit_workbench.p90_component_contracts import declared_requirements
+from bybit_workbench.p90_registry_entry_input import (
+    ENTRY_READER_CREDENTIAL_DELIVERY, loaded_entry_release, preflight_password,
+)
+req=json.loads(sys.argv[1])
+candidate=ComponentRelease(**req['candidate'])
+prior=ComponentRelease(**req['prior'])
+component=candidate.component_id
+gid=grp.getgrnam('cripta').gr_gid
+if ENTRY_READER_CREDENTIAL_DELIVERY!='SYSTEMD_ENCRYPTED_ROLE_V1':
+    raise RuntimeError('ENTRY_PREFLIGHT_DELIVERY')
+loaded=loaded_entry_release(component,Path.cwd()/'operations/connectivity/universal_entry_consumer.py',gid=gid)
+if loaded!=candidate:
+    raise RuntimeError('ENTRY_PREFLIGHT_LOADED')
+reader=RuntimeReceiptReader.production(reader_gid=gid)
+selected=reader.read_authenticated_local(prior,approved_password=lambda role:preflight_password(component,role))
+if (selected.release!=prior or not selected.database_verified
+        or selected.control_plane!='VERIFIED_DB_SELECTION'
+        or selected.receipt().get('generation_id')!=req['generation_id']):
+    raise RuntimeError('ENTRY_PREFLIGHT_SELECTION')
+requirements=declared_requirements(prior)
+if len(requirements)!=2 or any(
+    (decision:=selected.resolve(required)).state!=ResolutionState.COMPATIBLE
+    or decision.provider is None or decision.generation_id!=req['generation_id']
+    for required in requirements
+):
+    raise RuntimeError('ENTRY_PREFLIGHT_INPUT')
+reader.assert_current(selected)
+print('ENTRY_REGISTRY_AUTH_PREFLIGHT=PASS')
+"""
+    command = [
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--unit=" + unit, "--property=Type=oneshot",
+        "--property=User=cripta", "--property=Group=cripta",
+        "--property=WorkingDirectory=" + str(root),
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
+        "--property=RestrictAddressFamilies=AF_UNIX", "--property=TimeoutStartSec=25",
+        "--property=LoadCredentialEncrypted=registry-reader-password:" + role,
+        "/usr/bin/env", "CRIPTA_RELEASE_COMMIT=" + candidate["source_commit"],
+        "PYTHONPATH=" + str(root / "src") + ":" + str(dependency / "usr/lib/python3.12/site-packages"),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", program, payload,
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=35, check=False,
+                                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError("ENTRY_REGISTRY_AUTH_PREFLIGHT_UNVERIFIED") from None
+    # Never echo child stderr, credential content or driver diagnostics.
+    _need(result.returncode == 0
+          and result.stdout == b"ENTRY_REGISTRY_AUTH_PREFLIGHT=PASS\n",
+          "ENTRY_REGISTRY_AUTH_PREFLIGHT_UNVERIFIED")
+
+
 def trading_dependency_binding(
     *, component: str, unit: str, sub: str, prior: bytes, source_commit: str,
     dependency_digest: str,
