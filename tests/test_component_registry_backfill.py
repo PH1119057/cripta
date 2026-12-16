@@ -1096,6 +1096,37 @@ def test_special_successor_terminal_proof(component, units, rollback):
     with pytest.raises(backfill.BackfillBlocked, match="SPECIAL_SUCCESSOR_TERMINAL"):
         select([rows[0], terminal])
 
+
+def test_special_successor_observation_reuses_terminal_artifact_after_reboot(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    key = "a" * 64
+    source, dependency = "c" * 40, "d" * 64
+    path = tmp_path / ("successor-activation-" + key + ".jsonl")
+    terminal = {
+        "phase": "COMPONENT_RUNTIME_ACCEPTED", "source_commit": source,
+        "dependency_digest": dependency,
+        "registry_processes": {"gateway.service": {"pid": 100}},
+    }
+    path.write_bytes(backfill._canonical(terminal) + b"\n")
+    selected = SimpleNamespace(plan={"component": "GATEWAY"})
+    monkeypatch.setattr(
+        backfill, "_protected_read", lambda value, *args, **kwargs: value.read_bytes(),
+    )
+    monkeypatch.setattr(backfill, "_inventory_history_paths", lambda *_: (path,))
+    monkeypatch.setattr(backfill, "special_successor_selection", lambda *_a, **_kw: selected)
+    stage = SimpleNamespace()
+    expected = {"GATEWAY": (source, dependency)}
+    before = {"gateway.service": {"MainPID": "200"}}
+
+    assert backfill._special_successor_history(
+        stage, tmp_path, expected, before, "e" * 40, lambda *_a: b"",
+    ) == {}
+    assert backfill._special_successor_history(
+        stage, tmp_path, expected, before, "e" * 40, lambda *_a: b"",
+        observation_only=True,
+    ) == {"GATEWAY": selected}
+
 def test_exit_successor_early_journal_and_checkpoint(tmp_path, monkeypatch):
     from unittest.mock import Mock
 
