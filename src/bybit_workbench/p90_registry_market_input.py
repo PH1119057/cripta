@@ -192,9 +192,10 @@ def attest_market_input_lanes(
             pin = read_market_publication_pin(connection, symbol=symbol, observed_at=observed_at)
             verify_source(pin, provider)
         except (ExitPublicationUnavailable, DirectedMarketInputBlocked) as exc:
-            setattr(exc, "market_component", "MARKET_SOURCE")
-            setattr(exc, "market_lane", "market-publication")
-            setattr(exc, "market_symbol", symbol)
+            failure: Any = exc
+            failure.market_component = "MARKET_SOURCE"
+            failure.market_lane = "market-publication"
+            failure.market_symbol = symbol
             raise
         pins[symbol] = (pin.source_session_id, pin.publication_id)
     if len(set(pins.values())) != 1:
