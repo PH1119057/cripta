@@ -187,12 +187,17 @@ def attest_snapshot(connection, request, *, observed_at):
     ), "LOADED_READER")
     provider = releases["MARKET_SOURCE"]
     observer_sources = {path: sources["ENTRY_OBSERVER", path] for path in observer._SOURCE_BLOBS}
-    first = observer.attest_observer_market_input(
-        connection, consumer=releases["ENTRY_OBSERVER"], provider=provider,
-        receipt=receipts["ENTRY_OBSERVER"], installed_sources=observer_sources,
-        reviewed_sources=observer_sources, observed_at=observed_at,
-        source_checkout=Path("/srv/cripta/source_checkout"), reviewed_abi_sources=abi,
-    )
+    try:
+        first = observer.attest_observer_market_input(
+            connection, consumer=releases["ENTRY_OBSERVER"], provider=provider,
+            receipt=receipts["ENTRY_OBSERVER"], installed_sources=observer_sources,
+            reviewed_sources=observer_sources, observed_at=observed_at,
+            source_checkout=Path("/srv/cripta/source_checkout"), reviewed_abi_sources=abi,
+        )
+    except Exception as exc:
+        setattr(exc, "market_component", "ENTRY_OBSERVER")
+        setattr(exc, "market_lane", "market-publication")
+        raise
     remaining = market.attest_market_input_lanes(
         connection, observed_at=observed_at, provider=provider,
         consumers={name: releases[name] for name in ("EXIT", "PRIVATE_RUNTIME")},
@@ -225,7 +230,9 @@ def serve_snapshot(request):
         ObserverPublicationPending,
     )
 
-    # Only existing typed temporary refusals may request a new complete
+    from bybit_workbench.p90_registry_market_input import MarketQuoteSamplePending
+
+    # Only exact typed temporary refusals may request a new complete
     # atomic snapshot. Structural, identity and other refusals stay fatal.
     for attempt in range(3):
         try:
@@ -241,42 +248,160 @@ def serve_snapshot(request):
                     return attest_snapshot(connection, request, observed_at=_snapshot_observed_at(connection))
                 finally:
                     connection.rollback()
-        except (ClosedRefTemporarilyUnavailable, ObserverPublicationPending):
-            if attempt == 2:
+        except Exception as exc:
+            temporary = isinstance(exc, (
+                ClosedRefTemporarilyUnavailable, ObserverPublicationPending,
+                MarketQuoteSamplePending,
+            ))
+            retry = temporary and attempt < 2
+            print(_DIAGNOSTIC_PREFIX + _canonical(
+                _failure_diagnostic(exc, attempt + 1, retry=retry)
+            ).decode("ascii"), file=sys.stderr, flush=True)
+            if not retry:
                 raise
             time.sleep(0.5 * (attempt + 1))
     raise MarketCollectorBlocked("MARKET_SHADOW_COLLECTOR_SNAPSHOT_UNAVAILABLE")
 
 
-def _child_refusal(result):
-    """Bounded diagnostic only; stderr never grants retry or acceptance."""
+_DIAGNOSTIC_PREFIX = "MARKET_SHADOW_DIAGNOSTIC="
+_SYMBOLS = frozenset({"APTUSDT", "ARBUSDT", "DOTUSDT", "INJUSDT", "LTCUSDT"})
+_TYPED_EXCEPTIONS = frozenset({
+    "ObserverPublicationPending", "ClosedRefTemporarilyUnavailable",
+    "ClosedRefStructuralError", "EntryPublicationUnavailable", "ExitPublicationUnavailable",
+    "R10ExecutionPublicationUnavailable", "DirectedMarketInputBlocked",
+    "MarketQuoteSamplePending", "ObserverMarketShadowBlocked", "MarketCollectorBlocked",
+})
+_OTHER_EXCEPTIONS = frozenset({
+    "KeyError", "TypeError", "ValueError", "AttributeError", "ImportError",
+    "ModuleNotFoundError", "RuntimeError", "OperationalError", "QueryCanceled",
+    "LockNotAvailable", "PermissionError", "FileNotFoundError", "AssertionError",
+    "UNKNOWN_EXCEPTION",
+})
+_DIAGNOSTIC_LANES = _LANES | {("MARKET_SOURCE", "market-publication")}
+_TEMPORARY_REASONS = {
+    "ObserverPublicationPending": "R06_PUBLICATION_IDENTITY_OR_AGE_INVALID",
+    "ClosedRefTemporarilyUnavailable": "R06_CLOSED_REF_TEMPORARILY_UNAVAILABLE",
+    "MarketQuoteSamplePending": "MARKET_SHADOW_NO_POSITIVE_SAMPLE:market-quote",
+}
+
+
+def _safe_reason(kind, reason):
+    if kind not in _TYPED_EXCEPTIONS or not isinstance(reason, str) or len(reason) > 240:
+        return "UNCLASSIFIED"
+    if re.fullmatch(r"(?:R06_|R08_|R10_|MARKET_SHADOW_|OBSERVER_MARKET_SHADOW_|"
+                    r"BLOCKED_INPUT_CONTRACT:)[A-Z0-9_:]{1,160}", reason):
+        return reason
+    if kind in ("DirectedMarketInputBlocked", "MarketQuoteSamplePending"):
+        if re.fullmatch(
+            r"(?:MARKET_SHADOW_DIVERGENCE|MARKET_SHADOW_NO_POSITIVE_SAMPLE):"
+            r"market-(?:publication|quote)", reason,
+        ):
+            return reason
+        matched = re.fullmatch(
+            r"MARKET_SHADOW_INPUT_UNVERIFIED:(market-(?:publication|quote)):"
+            r"([A-Z0-9]+):(R(?:08|10)_[A-Z0-9_:]{1,140}|UNCLASSIFIED)", reason,
+        )
+        if matched and matched[2] in _SYMBOLS:
+            return reason
+        if re.fullmatch(r"BLOCKED_INPUT_CONTRACT:market-(?:publication|quote):"
+                        r"[A-Z0-9_]{1,120}", reason):
+            return reason
+    return "UNCLASSIFIED"
+
+
+def _failure_diagnostic(exc, attempt, *, retry):
+    kind = type(exc).__name__
+    if kind not in _TYPED_EXCEPTIONS | _OTHER_EXCEPTIONS:
+        kind = "UNKNOWN_EXCEPTION"
+    reason = _safe_reason(kind, str(exc))
+    component = getattr(exc, "market_component", None)
+    lane = getattr(exc, "market_lane", None)
+    symbol = getattr(exc, "market_symbol", None)
+    if (component, lane) not in _DIAGNOSTIC_LANES:
+        component = lane = None
+    if symbol not in _SYMBOLS or component is None:
+        symbol = None
+    return {
+        "schema": 1, "exception": kind, "reason": reason, "component": component,
+        "lane": lane, "symbol": symbol, "attempt": attempt,
+        "disposition": "RETRY" if retry else "STOP",
+    }
+
+
+def _child_diagnostics(result):
+    """Bounded typed coordinates only, never forward raw child stderr."""
     raw = getattr(result, "stderr", b"")
     if not isinstance(raw, bytes) or not 0 < len(raw) <= 16384:
-        return "CHILD_REFUSED"
-    lines = raw.decode("ascii", errors="replace").strip().splitlines()
-    if not lines:
-        return "CHILD_REFUSED"
-    matched = re.fullmatch(
-        r"(?:[a-zA-Z_][a-zA-Z0-9_]*\.)*"
-        r"(ObserverPublicationPending|ClosedRefTemporarilyUnavailable|"
-        r"ClosedRefStructuralError|EntryPublicationUnavailable|ExitPublicationUnavailable|"
-        r"R10ExecutionPublicationUnavailable|DirectedMarketInputBlocked|"
-        r"ObserverMarketShadowBlocked|MarketCollectorBlocked): ([A-Z][A-Z0-9_:]{1,90})",
-        lines[-1],
-    )
-    if matched and matched[2].startswith(("R06_", "R08_", "R10_", "MARKET_SHADOW_",
-                                          "OBSERVER_MARKET_SHADOW_", "BLOCKED_INPUT_CONTRACT:")):
-        if matched[1] == "ObserverPublicationPending" and (
-            matched[2] == "R06_PUBLICATION_IDENTITY_OR_AGE_INVALID"
-        ):
-            return "CHILD_R06_PUBLICATION_AGE_PENDING"
-        return "CHILD_" + matched[2].replace(":", "_")
-    return "CHILD_REFUSED"
+        return ()
+    rows = []
+    for line in raw.decode("ascii", errors="replace").splitlines():
+        if not line.startswith(_DIAGNOSTIC_PREFIX):
+            continue
+        try:
+            row = json.loads(line[len(_DIAGNOSTIC_PREFIX):])
+        except ValueError:
+            return ()
+        if not isinstance(row, dict) or set(row) != {
+            "schema", "exception", "reason", "component", "lane", "symbol",
+            "attempt", "disposition",
+        }:
+            return ()
+        kind, reason = row["exception"], row["reason"]
+        component, lane, symbol = row["component"], row["lane"], row["symbol"]
+        if (not all(isinstance(x, str) for x in (kind, reason, row["disposition"]))
+                or any(x is not None and not isinstance(x, str)
+                       for x in (component, lane, symbol))
+                or type(row["schema"]) is not int or row["schema"] != 1
+                or kind not in _TYPED_EXCEPTIONS | _OTHER_EXCEPTIONS
+                or (reason != "UNCLASSIFIED" and _safe_reason(kind, reason) != reason)
+                or (component, lane) not in _DIAGNOSTIC_LANES | {(None, None)}
+                or (symbol is not None and (symbol not in _SYMBOLS or component is None))
+                or type(row["attempt"]) is not int or row["attempt"] != len(rows) + 1
+                or not 1 <= row["attempt"] <= 3
+                or row["disposition"] not in {"RETRY", "STOP"}
+                or (rows and rows[-1]["disposition"] != "RETRY")
+                or (row["disposition"] == "RETRY" and (
+                    row["attempt"] == 3 or _TEMPORARY_REASONS.get(kind) != reason
+                ))):
+            return ()
+        rows.append(row)
+    return tuple(rows)
+
+
+def _child_refusal(result):
+    """Diagnostic only; neither stderr nor a reason string grants acceptance."""
+    rows = _child_diagnostics(result)
+    if rows and rows[-1]["disposition"] == "STOP":
+        kind, reason = rows[-1]["exception"], rows[-1]["reason"]
+        if reason == "UNCLASSIFIED":
+            return "CHILD_" + kind.upper()
+    else:
+        raw = getattr(result, "stderr", b"")
+        if not isinstance(raw, bytes) or not 0 < len(raw) <= 16384:
+            return "CHILD_REFUSED"
+        lines = raw.decode("ascii", errors="replace").strip().splitlines()
+        if not lines:
+            return "CHILD_REFUSED"
+        matched = re.fullmatch(
+            r"(?:[a-zA-Z_][a-zA-Z0-9_]*\.)*([a-zA-Z_][a-zA-Z0-9_]*): (.{1,240})",
+            lines[-1],
+        )
+        if not matched:
+            return "CHILD_REFUSED"
+        kind, reason = matched[1], _safe_reason(matched[1], matched[2])
+        if reason == "UNCLASSIFIED":
+            return "CHILD_REFUSED"
+    if kind == "ObserverPublicationPending" and reason == "R06_PUBLICATION_IDENTITY_OR_AGE_INVALID":
+        return "CHILD_R06_PUBLICATION_AGE_PENDING"
+    return "CHILD_" + reason.replace(":", "_").replace("-", "_").upper()
 
 
 def _read_result(result, raw, uid, plan):
     from component_registry_backfill import verify_market_shadow_evidence
 
+    for diagnostic in _child_diagnostics(result):
+        print(_DIAGNOSTIC_PREFIX + _canonical(diagnostic).decode("ascii"),
+              file=sys.stderr, flush=True)
     _need(result.returncode == 0 and 0 < len(result.stdout) <= 65536, _child_refusal(result))
     try:
         row = json.loads(result.stdout)

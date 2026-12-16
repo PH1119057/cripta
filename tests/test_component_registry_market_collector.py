@@ -290,3 +290,113 @@ def test_market_snapshot_clock_rejects_invalid_evidence(value):
     db = SimpleNamespace(execute=lambda _: SimpleNamespace(fetchone=lambda: value))
     with pytest.raises(collector.MarketCollectorBlocked, match="SNAPSHOT_CLOCK"):
         collector._snapshot_observed_at(db)
+
+
+@pytest.mark.parametrize("reason", [
+    "MARKET_SHADOW_DIVERGENCE:market-quote",
+    "MARKET_SHADOW_NO_POSITIVE_SAMPLE:market-quote",
+    "MARKET_SHADOW_INPUT_UNVERIFIED:market-publication:APTUSDT:R08_PUBLICATION_MISSING",
+])
+def test_market_real_lane_reasons_survive_child_boundary(reason, capsys):
+    from bybit_workbench.p90_registry_market_input import DirectedMarketInputBlocked
+
+    exc = DirectedMarketInputBlocked(reason, component="EXIT", lane=reason.split(":")[1],
+                                     symbol="APTUSDT")
+    diagnostic = collector._failure_diagnostic(exc, 1, retry=False)
+    result = SimpleNamespace(
+        returncode=1, stdout=b"",
+        stderr=collector._DIAGNOSTIC_PREFIX.encode() + collector._canonical(diagnostic)
+        + b"\nraw traceback secret\n",
+    )
+    expected = "CHILD_" + reason.replace(":", "_").replace("-", "_").upper()
+    assert collector._child_refusal(result) == expected
+    with pytest.raises(collector.MarketCollectorBlocked, match=expected):
+        collector._read_result(result, b"x", 107, object())
+    log = capsys.readouterr().err
+    assert reason in log and '"component":"EXIT"' in log and '"attempt":1' in log
+    assert "raw traceback secret" not in log
+
+
+@pytest.mark.parametrize("fault", ["component", "lane", "symbol", "reason", "attempt",
+                                  "retry", "type"])
+def test_market_child_diagnostic_rejects_fabricated_coordinates(fault):
+    from bybit_workbench.p90_registry_market_input import DirectedMarketInputBlocked
+
+    exc = DirectedMarketInputBlocked("MARKET_SHADOW_DIVERGENCE:market-quote",
+                                     component="EXIT", lane="market-quote")
+    row = collector._failure_diagnostic(exc, 1, retry=False)
+    changes = {
+        "component": {"component": "GATEWAY"}, "lane": {"lane": "other"},
+        "symbol": {"symbol": "SECRET"}, "reason": {"reason": "raw secret"},
+        "attempt": {"attempt": 4}, "retry": {"disposition": "RETRY"},
+        "type": {"exception": []},
+    }
+    row.update(changes[fault])
+    result = SimpleNamespace(
+        returncode=1, stdout=b"",
+        stderr=collector._DIAGNOSTIC_PREFIX.encode() + collector._canonical(row),
+    )
+    assert collector._child_diagnostics(result) == ()
+    assert collector._child_refusal(result) == "CHILD_REFUSED"
+
+
+@pytest.mark.parametrize("case", ["recover", "exhaust", "structural"])
+def test_market_quote_pending_snapshot_retry_is_bounded(monkeypatch, capsys, case):
+    import psycopg
+
+    from bybit_workbench.p90_registry_market_input import (
+        DirectedMarketInputBlocked,
+        MarketQuoteSamplePending,
+    )
+
+    calls, rollbacks, sleeps = [], [], []
+
+    class DB:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def execute(self, sql):
+            assert sql == "SELECT pg_catalog.clock_timestamp()"
+            return SimpleNamespace(fetchone=lambda: (datetime(2026, 12, 16, tzinfo=UTC),))
+
+        def rollback(self):
+            rollbacks.append(self)
+
+    def connect(**kwargs):
+        assert "default_transaction_read_only=on" in kwargs["options"]
+        db = DB()
+        calls.append(db)
+        return db
+
+    def attest(db, request, *, observed_at):
+        assert db.read_only and db.isolation_level == psycopg.IsolationLevel.REPEATABLE_READ
+        if case == "structural":
+            raise DirectedMarketInputBlocked(
+                "MARKET_SHADOW_DIVERGENCE:market-quote", component="EXIT", lane="market-quote",
+            )
+        if case == "exhaust" or len(calls) == 1:
+            raise MarketQuoteSamplePending(
+                "MARKET_SHADOW_NO_POSITIVE_SAMPLE:market-quote",
+                component="PRIVATE_RUNTIME", lane="market-quote",
+            )
+        return ("fresh complete snapshot",)
+
+    monkeypatch.setattr(psycopg, "connect", connect)
+    monkeypatch.setattr(collector, "attest_snapshot", attest)
+    monkeypatch.setattr(collector.time, "sleep", sleeps.append)
+    if case == "recover":
+        assert collector.serve_snapshot({}) == ("fresh complete snapshot",)
+        assert len(calls) == 2 and sleeps == [0.5]
+    else:
+        with pytest.raises(DirectedMarketInputBlocked):
+            collector.serve_snapshot({})
+        assert len(calls) == (3 if case == "exhaust" else 1)
+        assert sleeps == ([0.5, 1.0] if case == "exhaust" else [])
+    assert rollbacks == calls
+    rows = collector._child_diagnostics(SimpleNamespace(stderr=capsys.readouterr().err.encode()))
+    assert len(rows) == (1 if case != "exhaust" else 3)
+    assert rows[-1]["disposition"] == ("RETRY" if case == "recover" else "STOP")
+    assert rows[-1]["attempt"] == len(rows)

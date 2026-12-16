@@ -34,7 +34,16 @@ from .p90_component_contracts import MARKET_PUBLICATION, MARKET_QUOTE, SemanticC
 
 
 class DirectedMarketInputBlocked(RuntimeError):
-    pass
+    def __init__(self, reason: str, *, component: str | None = None,
+                 lane: str | None = None, symbol: str | None = None):
+        super().__init__(reason)
+        self.market_component = component
+        self.market_lane = lane
+        self.market_symbol = symbol
+
+
+class MarketQuoteSamplePending(DirectedMarketInputBlocked):
+    """All quote samples refused for exact, reviewed freshness predicates."""
 
 
 def selected_provider(selection: RuntimeSelection, lane: str,
@@ -175,8 +184,14 @@ def attest_market_input_lanes(
     # later refuses due to field freshness before returning its provider.
     pins = {}
     for symbol in _SHADOW_SYMBOLS:
-        pin = read_market_publication_pin(connection, symbol=symbol, observed_at=observed_at)
-        verify_source(pin, provider)
+        try:
+            pin = read_market_publication_pin(connection, symbol=symbol, observed_at=observed_at)
+            verify_source(pin, provider)
+        except (ExitPublicationUnavailable, DirectedMarketInputBlocked) as exc:
+            setattr(exc, "market_component", "MARKET_SOURCE")
+            setattr(exc, "market_lane", "market-publication")
+            setattr(exc, "market_symbol", symbol)
+            raise
         pins[symbol] = (pin.source_session_id, pin.publication_id)
     if len(set(pins.values())) != 1:
         raise DirectedMarketInputBlocked("MARKET_SHADOW_PUBLICATION_SPLIT")
@@ -196,10 +211,16 @@ def attest_market_input_lanes(
                 provider=provider, reader=reader, blocked=blocked,
             )
             if not result["same_result"]:
-                raise DirectedMarketInputBlocked("MARKET_SHADOW_DIVERGENCE:" + lane)
+                raise DirectedMarketInputBlocked(
+                    "MARKET_SHADOW_DIVERGENCE:" + lane,
+                    component=component, lane=lane, symbol=symbol,
+                )
             if result["data_available"]:
                 if result["publication_id"] != pins[symbol][1]:
-                    raise DirectedMarketInputBlocked("MARKET_SHADOW_PUBLICATION_SPLIT")
+                    raise DirectedMarketInputBlocked(
+                        "MARKET_SHADOW_PUBLICATION_SPLIT",
+                        component=component, lane=lane, symbol=symbol,
+                    )
             elif lane != "market-quote" or result["legacy_reason"] not in _QUOTE_FRESHNESS_REFUSALS:
                 reason = result["legacy_reason"]
                 safe = reason if isinstance(reason, str) and re.fullmatch(
@@ -207,10 +228,19 @@ def attest_market_input_lanes(
                 ) else "UNCLASSIFIED"
                 raise DirectedMarketInputBlocked(
                     f"MARKET_SHADOW_INPUT_UNVERIFIED:{lane}:{symbol}:{safe}",
+                    component=component, lane=lane, symbol=symbol,
                 )
             results.append(result)
         if not any(row["data_available"] for row in results):
-            raise DirectedMarketInputBlocked("MARKET_SHADOW_NO_POSITIVE_SAMPLE:" + lane)
+            blocked_type = (
+                MarketQuoteSamplePending
+                if lane == "market-quote" and all(
+                    row["same_result"] and row["legacy_reason"] in _QUOTE_FRESHNESS_REFUSALS
+                    for row in results
+                ) else DirectedMarketInputBlocked
+            )
+            raise blocked_type("MARKET_SHADOW_NO_POSITIVE_SAMPLE:" + lane,
+                               component=component, lane=lane)
         evidence.append({
             "consumer": component, "lane": lane, "contract_id": contract.contract_id,
             "generation_id": generation, "receipt_sha256": selected[(component, lane)],

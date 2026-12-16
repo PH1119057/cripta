@@ -173,10 +173,18 @@ def test_fixed_market_shadow_rejects_all_refused_or_identity_error(monkeypatch, 
     monkeypatch.setattr(market, "read_r10_execution_quote",
                         Mock(side_effect=R10ExecutionPublicationUnavailable(reason)))
     consumers, receipts = _shadow_receipts()
-    with pytest.raises(market.DirectedMarketInputBlocked, match=expected):
+    with pytest.raises(market.DirectedMarketInputBlocked, match=expected) as caught:
         market.attest_market_input_lanes(
             _shadow_db(), observed_at=NOW, provider=SOURCE, consumers=consumers, receipts=receipts,
         )
+    exc = caught.value
+    assert exc.market_component == "EXIT" and exc.market_lane == "market-quote"
+    if expected == "NO_POSITIVE_SAMPLE":
+        assert isinstance(exc, market.MarketQuoteSamplePending)
+        assert exc.market_symbol is None
+    else:
+        assert not isinstance(exc, market.MarketQuoteSamplePending)
+        assert exc.market_symbol == "APTUSDT"
 
 
 def test_fixed_market_shadow_rejects_scope_receipt_and_publication_split(monkeypatch):
