@@ -1,4 +1,6 @@
 {
   "schema_version": 6,
-  "operation": "OBSERVE_COMPONENT_REGISTRY_SHADOW"
+  "operation": "ACCEPT_CURRENT_COMPONENT_LINEAGE",
+  "shadow_sha256": "87bc61fdef7a073511663007269e0d85e5f9e0efc387ba9ded98124632e4f697",
+  "prior_generation": "initial-865-20261214"
 }

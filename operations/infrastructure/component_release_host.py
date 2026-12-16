@@ -3341,7 +3341,8 @@ def _collect_current_lineage(
             "state": "OBSERVE_ONLY", "journal_sha256": _hash(journal_raw),
             "schema_sha256": schema_sha, "event_id": event["event_id"],
             "release": event["release_commit"], "blocked_at": event["blocked_at"],
-            "recovered_at": event["recovered_at"], "process_started_at": event["process_started_at"],
+            "recovered_at": event["recovered_at"],
+            "process_started_at": event["process_started_at"],
             "first_mtime_ms": first_mtime, "last_mtime_ms": last_mtime,
             "liveness_max_age_seconds": 60, "no_dispatch": True,
         },
@@ -3411,6 +3412,10 @@ def _commit_lineage_plan(
         _need(observed.candidate == ("ACTIVE", plan.previous_generation, None)
               and store.transition_phase(key, "commit-intent") == marker,
               "LINEAGE_COMMIT_HISTORY")
+        _need(observed.activation_evidence == ({
+            "index_digest": digest(candidate), "previous": plan.previous_generation,
+            "rollback_of": None,
+        },), "LINEAGE_ACTIVATION_EVENT")
         pids = physical(candidate)
         if store.pending() is not None:
             _need(store.pending() == fence, "LINEAGE_FENCE")
@@ -3422,22 +3427,31 @@ def _commit_lineage_plan(
         _need(terminal is None or terminal == outcome, "LINEAGE_TERMINAL_HISTORY")
         store.record_transition_phase(key, "terminal", outcome)
         return "ACTIVATED"
-    _need(observed.active == store.active() == prior and terminal is None
+    _need(observed.active == store.active() == prior
           and observed.candidate in (None, ("PREPARED", plan.previous_generation, None))
           and not observed.activation_evidence, "LINEAGE_PRIOR_OUTCOME")
     pids = physical(prior)
+    rolled_back = canonical({"schema": 1, "result": "NOT_ACTIVATED",
+                             "index_sha256": digest(prior)})
+    if terminal is not None:
+        _need(terminal == rolled_back and store.pending() is None
+              and observed.candidate == ("PREPARED", plan.previous_generation, None),
+              "LINEAGE_ROLLBACK_HISTORY")
+        store.verify_selected_delivery(prior)
+        return "NOT_ACTIVATED"
     if store.pending() is not None:
         _need(store.pending() == fence and observed.candidate ==
               ("PREPARED", plan.previous_generation, None), "LINEAGE_FENCE")
         # A known uncommitted outcome restores the exact prior projection.
         _need(adapter.reconcile(verified_physical_index=prior, loaded_pids=pids)
               == "NOT_ACTIVATED", "LINEAGE_ROLLBACK")
-        if store.transition_phase(key, "commit-intent") is not None:
-            store.record_transition_phase(key, "terminal", canonical({
-                "schema": 1, "result": "NOT_ACTIVATED", "index_sha256": digest(prior),
-            }))
-            return "NOT_ACTIVATED"
-    _need(store.transition_phase(key, "commit-intent") is None, "LINEAGE_COMMIT_REPLAY")
+    if store.transition_phase(key, "commit-intent") is not None:
+        _need(store.transition_phase(key, "commit-intent") == marker
+              and observed.candidate == ("PREPARED", plan.previous_generation, None),
+              "LINEAGE_COMMIT_HISTORY")
+        store.verify_selected_delivery(prior)
+        store.record_transition_phase(key, "terminal", rolled_back)
+        return "NOT_ACTIVATED"
     verify_candidate_proofs()
     if observed.candidate is None:
         adapter.prepare(plan)
@@ -3475,8 +3489,9 @@ def _accept_current_component_lineage(
 ) -> str:
     """Only the reviewed fixed two-component request may close initial restrictions."""
     request = json.loads(raw)
-    _need(set(request) == {"schema_version", "operation", "shadow_sha256", "prior_generation"}
-          and request["schema_version"] == 6
+    _need(isinstance(request, dict)
+          and set(request) == {"schema_version", "operation", "shadow_sha256", "prior_generation"}
+          and type(request["schema_version"]) is int and request["schema_version"] == 6
           and request["operation"] == "ACCEPT_CURRENT_COMPONENT_LINEAGE"
           and isinstance(request["shadow_sha256"], str)
           and _DIGEST.fullmatch(request["shadow_sha256"]) is not None
@@ -3551,8 +3566,12 @@ def _accept_current_component_lineage(
                 prior_index, plan = canonical(saved["prior"]), decode_plan(saved["plan"])
                 _need(plan.generation_id == "lineage-" + key
                       and plan.previous_generation == request["prior_generation"]
-                      and parse(prior_index)["generation_id"] == plan.previous_generation,
+                      and parse(prior_index)["generation_id"] == plan.previous_generation
+                      and not plan_admission(plan),
                       "LINEAGE_INTENT_SCOPE")
+                from component_registry_writer import plan_lineage
+
+                _need(set(plan_lineage(plan)) == _LINEAGE_TARGETS, "LINEAGE_INTENT_PROOFS")
             result = _commit_lineage_plan(
                 adapter=adapter, module=module, prior=prior_index, plan=plan, key=key,
                 collect=collect, source_check=source_check,
