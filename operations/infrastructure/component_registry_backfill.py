@@ -578,6 +578,31 @@ def _require_admissible_inventory(
          "OBSERVATION_ONLY_INVENTORY")
 
 
+def _initial_graph_plan(
+    *, generation_id: str, inventory: tuple[PhysicalMember, ...],
+    provided: tuple[Any, ...], required: tuple[Any, ...],
+    admission: Mapping[str, Mapping[str, Any]] | None = None,
+) -> Any:
+    """Exact draft shared by collectors and verifier; admission is writer-only.
+
+    Observation proves endpoint behavior but does not grant permission.
+    Only the verified publication plan carries transitional restrictions.
+    """
+    from bybit_workbench.component_compatibility_registry import ActiveSelection
+    from component_registry_writer import build_plan
+
+    inventory_digest(inventory)
+    releases = tuple(member.release() for member in inventory)
+    return build_plan(
+        generation_id=generation_id, previous_generation=None,
+        selected=tuple(ActiveSelection(generation_id, release, generation_id, release)
+                       for release in releases),
+        provided=provided, required=required,
+        installed_at={member.component: member.accepted_at for member in inventory},
+        admission=admission,
+    )
+
+
 def build_initial_plan(
     *, generation_id: str, inventory: tuple[PhysicalMember, ...],
     provided: tuple[Any, ...], required: tuple[Any, ...],
@@ -593,7 +618,7 @@ def build_initial_plan(
 ) -> Any:
     """Build an activation candidate with explicit transitional admission."""
     _require_admissible_inventory(inventory, allow_transitional=allow_transitional)
-    return _build_initial_shadow_plan(
+    observed = _build_initial_shadow_plan(
         generation_id=generation_id, inventory=inventory, provided=provided,
         required=required, reviewed_lanes=reviewed_lanes, legacy=legacy,
         r06_equality=r06_equality, market_shadow=market_shadow,
@@ -601,6 +626,20 @@ def build_initial_plan(
         baseline_shadow=baseline_shadow, private_proof_shadow=private_proof_shadow,
         remaining_endpoint_shadow=remaining_endpoint_shadow,
     )
+    admission = _inventory_admission(inventory)
+    if not admission:
+        return observed
+    # Do not feed restricted production receipts to observation collectors.
+    # All endpoint evidence was verified against observed, and the only
+    # difference in the publication plan is explicit admission metadata.
+    published = _initial_graph_plan(
+        generation_id=generation_id, inventory=inventory, provided=provided,
+        required=required, admission=admission,
+    )
+    need(published.releases == observed.releases and published.contracts == observed.contracts
+         and published.resolutions == observed.resolutions, "INITIAL_ADMISSION_GRAPH_DRIFT")
+    physical_index(published, inventory)
+    return published
 
 
 def _build_initial_shadow_plan(
@@ -622,20 +661,10 @@ def _build_initial_shadow_plan(
     The caller supplies reviewed endpoint contracts and actual legacy results;
     this function does not infer either from the physical inventory.
     """
-    from bybit_workbench.component_compatibility_registry import ActiveSelection
-    from component_registry_writer import build_plan
-
     from component_registry_remaining_sources import require_endpoint_attestation
 
-    inventory_digest(inventory)
-    releases = tuple(member.release() for member in inventory)
-    plan = build_plan(
-        generation_id=generation_id, previous_generation=None,
-        selected=tuple(ActiveSelection(generation_id, release, generation_id, release)
-                       for release in releases),
-        provided=provided, required=required,
-        installed_at={member.component: member.accepted_at for member in inventory},
-        admission=_inventory_admission(inventory),
+    plan = _initial_graph_plan(
+        generation_id=generation_id, inventory=inventory, provided=provided, required=required,
     )
     # A declared COMPATIBLE resolution is not an executable endpoint proof.
     require_endpoint_attestation(reviewed_lanes, plan=plan, inventory=inventory,
@@ -3942,8 +3971,13 @@ def activate_initial_registry(
     )
     need(inventory_digest(inventory()) == evidence.inventory_sha256, "INITIAL_COHORT_DRIFT")
     source_check()
+    observed_plan = _initial_graph_plan(
+        generation_id=generation_id, inventory=before,
+        provided=evidence.provided, required=evidence.required,
+    )
     store.record_initial_shadow(
         plan.index, inventory_sha256=evidence.inventory_sha256,
+        observation_index=observed_plan.index,
         physical_inventory=inventory_snapshot(before),
         legacy=tuple((c, lane, evidence.legacy[(c, lane)])
                      for c, lane in sorted(evidence.reviewed_lanes)),

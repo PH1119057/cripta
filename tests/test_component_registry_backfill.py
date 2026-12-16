@@ -1959,3 +1959,57 @@ def test_historical_exit_successor_accepts_bridge_to_physical_predecessor(
         "reviewed_main": "f" * 40,
         "plan": bridge_plan,
     }
+
+
+def test_transitional_publication_does_not_relabel_observation_receipts(tmp_path):
+    import os
+    from dataclasses import replace
+
+    from component_registry_receipts import ReceiptDirectory, parse
+
+    from bybit_workbench.component_compatibility_registry import (
+        ContractRange, ContractVersion, ProvidedContract, RequiredContract,
+        ResolutionState, resolve_receipt_input,
+    )
+
+    consumer = member("ENTRY_MAIN", 101)
+    provider = replace(member("ENTRY_OBSERVER", 102),
+                       selection_kind="OBSERVER_INVOCATION_OBSERVED",
+                       selection_journal_sha256="f" * 64)
+    cv, pv = consumer.release(), provider.release()
+    version = ContractVersion.parse("1.0.0")
+    requirement = RequiredContract(cv.component_id, cv.release_id, "input",
+                                   pv.component_id, "facts",
+                                   ContractRange(version, ContractVersion.parse("2.0.0")),
+                                   "e" * 64)
+    provision = ProvidedContract(pv.component_id, pv.release_id, "facts", version, "e" * 64)
+    lane = (consumer.component, "input")
+    inventory = (consumer, provider)
+    graph = dict(generation_id="initial-transitional", inventory=inventory,
+                 provided=(provision,), required=(requirement,))
+    observed = backfill._initial_graph_plan(**graph)
+    published = backfill.build_initial_plan(
+        **graph, reviewed_lanes=frozenset({lane}), legacy={lane: "COMPATIBLE"},
+        allow_transitional=True,
+    )
+    assert observed.index != published.index
+    assert observed.releases == published.releases
+    assert resolve_receipt_input(receipt=parse(dict(observed.receipts)[consumer.component]),
+                                 consumer=cv, requirement=requirement).state == ResolutionState.COMPATIBLE
+    blocked = resolve_receipt_input(receipt=parse(dict(published.receipts)[consumer.component]),
+                                    consumer=cv, requirement=requirement)
+    assert blocked.state == ResolutionState.BLOCKED_INPUT_CONTRACT
+    assert blocked.reason == "PROVIDER_TRANSITIONAL_ADMISSION"
+    store = ReceiptDirectory(tmp_path, owner_uid=os.geteuid())
+    key = store.record_initial_shadow(
+        published.index, observation_index=observed.index,
+        inventory_sha256=backfill.inventory_digest(inventory),
+        physical_inventory=backfill.inventory_snapshot(inventory),
+        legacy=((consumer.component, "input", "COMPATIBLE"),), r06_equality=(),
+    )
+    audit = parse((tmp_path / ("initial-shadow-" + key + ".json")).read_bytes())
+    assert audit["index_digest"] == backfill.digest(published.index)
+    assert audit["observation_index"] == parse(observed.index)
+    assert audit["observation_index_digest"] == backfill.digest(observed.index)
+    assert audit["activation_authority"] is False
+    assert store.pending() is None and store.active() is None

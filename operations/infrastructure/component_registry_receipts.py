@@ -329,6 +329,7 @@ class ReceiptDirectory(_ReceiptFiles):
         baseline_shadow: tuple[Mapping[str, Any], ...] = (),
         private_proof_shadow: tuple[Mapping[str, Any], ...] = (),
         remaining_endpoint_shadow: tuple[Mapping[str, Any], ...] = (),
+        observation_index: bytes | None = None,
     ) -> str:
         """Immutable controller audit of independently admitted initial shadow.
 
@@ -355,6 +356,11 @@ class ReceiptDirectory(_ReceiptFiles):
         need(bool(legacy) and len({(r[0], r[1]) for r in legacy}) == len(legacy)
              and all(len(r) == 3 and r[0] in value["members"] for r in legacy),
              "INITIAL_SHADOW_LANES")
+        observation = parse(observation_index) if observation_index is not None else value
+        need(observation.get("generation_id") == value["generation_id"]
+             and set(observation.get("members", {})) == set(value["members"])
+             and all(observation["members"][c]["release"] == member["release"]
+                     for c, member in value["members"].items()), "INITIAL_SHADOW_OBSERVATION_SCOPE")
         raw = canonical({
             "schema": 1, "generation_id": value["generation_id"],
             "index_digest": digest(index), "inventory_sha256": inventory_sha256,
@@ -365,6 +371,8 @@ class ReceiptDirectory(_ReceiptFiles):
             **({"private_proof_shadow": private_proof_shadow} if private_proof_shadow else {}),
             **({"remaining_endpoint_shadow": remaining_endpoint_shadow}
                if remaining_endpoint_shadow else {}),
+            **({"observation_index": observation, "observation_index_digest": digest(canonical(observation))}
+               if observation != value else {}),
             "activation_authority": False,
         })
         key = digest(raw)
