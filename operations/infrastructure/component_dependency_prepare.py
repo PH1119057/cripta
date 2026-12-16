@@ -3108,7 +3108,7 @@ def _successor_prepared_receipt(
     if prior_manifest_sha256 is not None:
         _need(allow_legacy_exit_preinitial
               and isinstance(prior_manifest_sha256, str)
-              and _DIGEST.fullmatch(prior_manifest_sha256) is not None,
+              and re.fullmatch(r"[a-f0-9]{64}", prior_manifest_sha256) is not None,
               "SUCCESSOR_PRIOR_MANIFEST_SCOPE")
     return dep.canonical({
         "state": "SEALED_SUCCESSOR_PREPARED", "request_sha256": dep.digest(prepared),
