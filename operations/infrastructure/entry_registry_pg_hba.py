@@ -23,6 +23,7 @@ TARGET = Path("/etc/postgresql/16/main/pg_hba.conf")
 CHECKPOINT_ROOT = Path("/data/cripta/script_archive/release_backups/pg_hba_entry_registry")
 RULES_SOURCE = Path(__file__).with_name("pg_hba_entry_registry.rules")
 POSTGRES_UNIT = "postgresql@16-main.service"
+RUNUSER = "/usr/sbin/runuser"
 ANCHOR = ("local", "all", "all", "peer")
 ROLES = ("cripta_registry_entry_main", "cripta_registry_entry_sub")
 PG_HBA_QUERY = """
@@ -131,13 +132,13 @@ def _run(command: list[str], *, input_text: str | None = None) -> subprocess.Com
 def _query_hba() -> tuple[str, int, list[tuple[str, ...]]]:
     base = ["/usr/bin/psql", "--no-psqlrc", "--dbname=cripta", "--csv", "--tuples-only",
             "--quiet", "--command"]
-    result = _run(["/usr/bin/runuser", "-u", "postgres", "--", *base, PG_HBA_ERROR_QUERY])
+    result = _run([RUNUSER, "-u", "postgres", "--", *base, PG_HBA_ERROR_QUERY])
     if result.returncode != 0:
         raise PgHbaDrift("PGHBA_CATALOG_ERROR_QUERY")
     error_rows = list(csv.reader(result.stdout.splitlines()))
     if len(error_rows) != 1 or len(error_rows[0]) != 2:
         raise PgHbaDrift("PGHBA_CATALOG_ERROR_RESULT")
-    result = _run(["/usr/bin/runuser", "-u", "postgres", "--", *base, PG_HBA_QUERY])
+    result = _run([RUNUSER, "-u", "postgres", "--", *base, PG_HBA_QUERY])
     if result.returncode != 0:
         raise PgHbaDrift("PGHBA_CATALOG_RULE_QUERY")
     rows = [tuple(row) for row in csv.reader(result.stdout.splitlines()) if row]
