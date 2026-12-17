@@ -478,10 +478,24 @@ def sealed_prearm_successor(old: bytes, prior: Path, root: Path, dependency: Pat
     return prearm_binding(original, prior, root, dependency)
 
 
-def _prior_operator_binding(backup: Path, *, allow_stage: bool) -> bytes:
+def _prior_operator_binding(
+    backup: Path, *, allow_stage: bool, expected_sha256: str | None = None,
+) -> bytes:
     path = backup / "prior.operator"
     if path.exists() or path.is_symlink():
         return read_file(path, 0, 0o600)
+    if expected_sha256 is not None:
+        # Older sealed Gateway bind checkpoints predate the operator member.
+        # Re-attestation may derive that member from the protected installed
+        # operator only when the reviewed request seals its exact digest.  A
+        # non-staging path must remain read-only; it must never materialize a
+        # missing historical member during activation or inventory readback.
+        installed = read_file(_OLD_OPERATOR, 0, 0o755, expected_sha256)
+        if allow_stage:
+            host._write(path, installed, 0, 0o600)
+            host._syncdir(backup)
+            return read_file(path, 0, 0o600, expected_sha256)
+        return installed
     need(allow_stage, "LEGACY_PRIOR_OPERATOR_REPAIR_SCOPE")
     installed = read_file(_OLD_OPERATOR, 0, 0o755)
     host._write(path, installed, 0, 0o600)
@@ -556,6 +570,7 @@ def successor_inputs(
     prior_deploy = old_bindings["candidate.deploy"]
     old_bindings["prior.operator"] = _prior_operator_binding(
         backup, allow_stage=allow_stage,
+        expected_sha256=prior_plan.get("prior_operator_sha256"),
     )
     prior_marker = unseal(prior_deploy)
     need(dep.digest(prior) == request["prior_unit_sha256"]
