@@ -12,20 +12,35 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$Commit,
+    [string]$BaseCommit = "main",
     [string]$OutputDirectory = (Join-Path $PWD "devtest-snapshots")
 )
 
 $ErrorActionPreference = "Stop"
 $resolvedCommit = (& git rev-parse --verify "$Commit^{commit}").Trim()
 $tree = (& git rev-parse --verify "$resolvedCommit^{tree}").Trim()
+$resolvedBase = (& git rev-parse --verify "$BaseCommit^{commit}").Trim()
+$mergeBase = (& git merge-base $resolvedBase $resolvedCommit).Trim()
+$changedFiles = @(& git diff --name-only $mergeBase $resolvedCommit)
 if ($resolvedCommit -notmatch '^[0-9a-f]{40}$' -or $tree -notmatch '^[0-9a-f]{40}$') {
     throw "Git identity verification failed"
 }
+if ($resolvedBase -notmatch '^[0-9a-f]{40}$' -or $mergeBase -notmatch '^[0-9a-f]{40}$') {
+    throw "Git base identity verification failed"
+}
 
-$paths = @(
+$requestedPaths = @(
     "AGENTS.md", ".python-version", "pyproject.toml", "uv.lock",
-    "operations", "src", "tests", "config", "research/server"
+    "operations", "scripts/devtest_snapshot.ps1", "src", "tests", "config", "research/server"
 )
+$paths = @()
+foreach ($candidatePath in $requestedPaths) {
+    $present = @(& git ls-tree -r --name-only $resolvedCommit -- $candidatePath)
+    if ($present.Count -gt 0) {
+        $paths += $candidatePath
+    }
+}
+$paths = @($paths)
 $null = New-Item -ItemType Directory -Force -Path $OutputDirectory
 $temp = Join-Path ([System.IO.Path]::GetTempPath()) ("cripta-devtest-" + [guid]::NewGuid().ToString("N"))
 $null = New-Item -ItemType Directory -Path $temp
@@ -49,6 +64,8 @@ try {
         schema = 1
         source_commit = $resolvedCommit
         source_tree = $tree
+        base_commit = $resolvedBase
+        changed_files = $changedFiles
         package_sha256 = $packageSha
         files = $files
         created_at_utc = [DateTime]::UtcNow.ToString("o")
@@ -57,7 +74,9 @@ try {
     $manifestPath = Join-Path $OutputDirectory ($resolvedCommit + ".json")
     $archivePath = Join-Path $OutputDirectory ($resolvedCommit + ".tar")
     Copy-Item -LiteralPath $archive -Destination $archivePath -Force
-    $manifest | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 -LiteralPath $manifestPath
+    $manifestJson = $manifest | ConvertTo-Json -Depth 6
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($manifestPath, $manifestJson + [Environment]::NewLine, $utf8NoBom)
     Write-Output ("ARCHIVE=" + (Resolve-Path -LiteralPath $archivePath))
     Write-Output ("MANIFEST=" + (Resolve-Path -LiteralPath $manifestPath))
     Write-Output ("COMMIT=" + $resolvedCommit)
