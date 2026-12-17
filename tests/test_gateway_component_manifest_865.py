@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -91,3 +92,28 @@ def test_historical_safety_accepts_sealed_predecessor_observer_commit() -> None:
     with pytest.raises(IdentityBlocked, match="GATEWAY_STATUS_RECEIPT:observer"):
         probe.validate_safety_snapshot(row)
     probe.validate_safety_snapshot(row, historical=True)
+
+
+def test_historical_compatibility_accepts_recorded_reader_roots(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    root = tmp_path
+    reader = "src/bybit_workbench/market_data/entry_publication_reader.py"
+    roots = {}
+    for index, label in enumerate((*probe.ROOTS, "GATEWAY"), start=1):
+        path = root / f"{index:040x}"
+        (path / reader).parent.mkdir(parents=True)
+        (path / reader).write_bytes(b"historical-reader")
+        roots[label] = path
+    monkeypatch.setattr(probe, "ROOTS", {label: roots[label] for label in probe.ROOTS})
+    stamp = datetime.now(UTC).isoformat()
+    row = {
+        "checked_at": stamp, "read_only": True, "producer": probe.MARKET,
+        "source_session": "session", "index_sha256": digest(probe.INDEX_DEF.encode()),
+        "readers": {
+            label: {"root": str(path), "reader_sha256": digest(b"historical-reader"),
+                    "publication_id": 1, "pin_digest": "a" * 64, "closed_scopes": 10}
+            for label, path in roots.items()
+        },
+    }
+    probe.validate_receipt(row, root=roots["GATEWAY"], historical=True)

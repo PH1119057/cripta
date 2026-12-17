@@ -207,7 +207,7 @@ with psycopg.connect('dbname=cripta user=cripta host=/var/run/postgresql connect
             "readers": readers}
 
 
-def validate_receipt(row: dict[str, Any], *, root: Path) -> None:
+def validate_receipt(row: dict[str, Any], *, root: Path, historical: bool = False) -> None:
     require(set(row) == {"checked_at", "read_only", "producer", "source_session",
                         "index_sha256", "readers"} and row["read_only"] is True
             and row["producer"] == MARKET and row["index_sha256"] == digest(INDEX_DEF.encode()),
@@ -218,9 +218,20 @@ def validate_receipt(row: dict[str, Any], *, root: Path) -> None:
     require(set(readers) == set(ROOTS) | {"GATEWAY"}, "GATEWAY_RECEIPT_READERS")
     for label, path in {**ROOTS, "GATEWAY": root}.items():
         r = readers[label]
+        recorded_root = Path(r.get("root", ""))
+        if historical:
+            path_ok = (recorded_root.is_absolute()
+                       and SHA.fullmatch(recorded_root.name) is not None
+                       and (recorded_root / READER).is_file())
+            reader_path = recorded_root / READER
+        else:
+            path_ok = r.get("root") == str(path)
+            reader_path = path / READER
         require(set(r) == {"root", "reader_sha256", "publication_id", "pin_digest",
-                           "closed_scopes"} and r["root"] == str(path) and r["reader_sha256"] ==
-                digest((path / READER).read_bytes()) and r["closed_scopes"] == 10
+                           "closed_scopes"} and path_ok and
+                SHA.fullmatch(recorded_root.name) is not None and
+                r["reader_sha256"] == digest(reader_path.read_bytes())
+                and r["closed_scopes"] == 10
                 and r["publication_id"] > 0 and DIGEST.fullmatch(r["pin_digest"]) is not None,
                 "GATEWAY_RECEIPT_READER:" + label)
     require(len({(r["publication_id"], r["pin_digest"]) for r in readers.values()}) == 1,
