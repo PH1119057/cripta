@@ -1226,8 +1226,10 @@ def launch(
     command.extend((
         "--setenv=DEV_TEST_SANDBOX_ROOT=/data/cripta/research/devtest/dev-env-001",
         "--setenv=DEV_TEST_SANDBOX_PGROOT=" + str(PROD_PG),
-        "--setenv=DEV_TEST_SANDBOX_CANDIDATE=" + str(CANDIDATE_PARENT),
-        "--setenv=P90_CANDIDATE_ROOT=" + str(CANDIDATE_PARENT),
+        # The sandbox bind maps the host disposable tree to this in-sandbox
+        # path; never expose the host-only path to the actor child.
+        "--setenv=DEV_TEST_SANDBOX_CANDIDATE=" + str(PROD_CANDIDATE),
+        "--setenv=P90_CANDIDATE_ROOT=" + str(PROD_CANDIDATE),
         "--setenv=DEV_TEST_SANDBOX_WHEELHOUSE=/data/cripta/research/devtest/dev-env-001/wheelhouse",
         "--setenv=DEV_TEST_SANDBOX_TOOLING_VENV=/data/cripta/research/devtest/dev-env-001/tooling-venv",
         "--setenv=DEV_TEST_TRUSTED_LAUNCHER=" + str(TRUSTED_CHILD),
