@@ -53,3 +53,18 @@ def test_reconstructed_predecessor_accepts_legacy_and_current_log_formats(
         candidate_sha,
         hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
     )
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid"), reason="Unix actor contract")
+def test_reviewed_runner_identity_is_separate_from_protected_main():
+    runner = importlib.import_module("p90_causal_candidate_archive_865")
+    candidate = "9a4ab718ef4e94ca3df5cb3554744085d88c2122"
+    reviewed_main = "4b1fd8614737e010750e0fe8b2c46de5e5c9b113"
+    reviewed_runner = "fb6e4b83de24acd5838e42881fda32da22506c7b"
+
+    assert runner._expected_worktree_head(
+        candidate, reviewed_main, None, reviewed_runner,
+    ) == reviewed_runner
+    assert runner._expected_worktree_head(
+        candidate, reviewed_main, None, None,
+    ) == reviewed_main

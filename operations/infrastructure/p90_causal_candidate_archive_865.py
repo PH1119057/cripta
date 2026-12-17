@@ -108,6 +108,18 @@ def _candidate_root_is_allowed() -> None:
         raise CandidateBlocked("CANDIDATE_ROOT_NOT_ALLOWLISTED")
 
 
+def _expected_worktree_head(
+    sha: str, reviewed_main: str | None, runner_commit: str | None,
+    reviewed_runner_commit: str | None,
+) -> str:
+    """Select the identity for the actual source tree being executed."""
+    # A reviewed rehearsal checkout can be newer than protected main.  Keep
+    # its identity separate from the protected-main ancestry identity.
+    return runner_commit or reviewed_runner_commit or (
+        sha if reviewed_main is None else reviewed_main
+    )
+
+
 def _reviewed_source_root(root: Path | None, reviewed_commit: str) -> Path:
     """Resolve reviewed tooling without allowing candidate/source confusion.
 
@@ -607,7 +619,9 @@ def run(sha: str, reviewed_main: str | None = None, *,
         dirty = _checked(
             ["git", "-C", str(repo), "status", "--porcelain=v1"], timeout=20,
         )
-        expected_head = runner_commit or (sha if reviewed_main is None else reviewed_main)
+        expected_head = _expected_worktree_head(
+            sha, reviewed_main, runner_commit, reviewed_runner_commit,
+        )
         if not _SHA.fullmatch(expected_head) or head != expected_head or dirty:
             raise CandidateBlocked("WORKTREE_SHA_OR_CLEAN_MISMATCH")
         if reviewed_main is not None:
