@@ -3882,7 +3882,10 @@ def verify_candidate_contract_rehearsal(
     reviewed = receipt.get("reviewed_main")
     reviewed_tokens = [line for line in log_raw.splitlines()
                        if line.startswith(b"P90_REVIEWED_REHEARSAL_TOOLING=PASS commit=")]
-    if receipt.get("mode") == "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL":
+    if receipt.get("mode") in (
+            "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL",
+            "OFFLINE_EXACT_EXISTING_ARCHIVE_FRESH_REHEARSAL",
+    ):
         need(isinstance(reviewed, str) and _SHA.fullmatch(reviewed) is not None
              and reviewed_tokens == [
                  (b"P90_REVIEWED_REHEARSAL_TOOLING=PASS commit=" + reviewed.encode("ascii"))
