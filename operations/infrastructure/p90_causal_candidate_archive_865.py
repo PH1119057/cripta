@@ -432,8 +432,10 @@ def run(sha: str, reviewed_main: str | None = None, *,
             raise CandidateBlocked("COMMIT_SHA_INVALID")
         if directed_subject is not None and reviewed_main is None:
             raise CandidateBlocked("DIRECTED_REHEARSAL_TOOLING_UNPINNED")
-        if (runner_commit is None) != (existing_receipt is None) or (
-                runner_commit is not None and reviewed_main is not None):
+        if ((existing_receipt is None and runner_commit is not None)
+                or (existing_receipt is not None
+                    and runner_commit is None and reviewed_main is None)
+                or (runner_commit is not None and reviewed_main is not None)):
             raise CandidateBlocked("CANDIDATE_REHEARSAL_MODE")
         repo = _REPO if reviewed_main is None else _REVIEWED_SOURCE
         if repo.resolve() != repo or not repo.is_dir():
@@ -458,6 +460,8 @@ def run(sha: str, reviewed_main: str | None = None, *,
             manifest["runner_commit"] = runner_commit
             manifest["prior_receipt_sha256"] = existing_receipt
             manifest["mode"] = "OFFLINE_EXACT_EXISTING_ARCHIVE_FRESH_REHEARSAL"
+        elif existing_receipt is not None:
+            manifest["prior_receipt_sha256"] = existing_receipt
         manifest["github_tree_inventory_sha256"] = _inventory_digest(repo, sha)
         _path_owned(_PARENT.parent)
         _path_owned(_PARENT, create=True)

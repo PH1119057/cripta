@@ -16,6 +16,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+_HISTORICAL_SHA = "9a4ab718ef4e94ca3df5cb3554744085d88c2122"
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "operations" / "infrastructure"))
 
@@ -109,6 +110,46 @@ def _protected_subject() -> dict:
     return _protected_inputs()[2]
 
 
+def _run_historical_reviewed_runner(subject_path: Path, candidate_root: Path,
+                                    test_case: unittest.TestCase) -> dict:
+    code = (
+        "import importlib,json,sys; from pathlib import Path; "
+        "module=importlib.import_module('component_contract_endpoint_rehearsal_865'); "
+        "print('REVIEWED_RUNNER=' + str(Path(module.__file__).resolve())); "
+        "print(json.dumps(module.run(Path(sys.argv[1]), candidate_root=Path(sys.argv[2])), "
+        "sort_keys=True, separators=(',', ':')))"
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join((
+        str(candidate_root), str(candidate_root / "src"),
+        str(ROOT / "operations" / "infrastructure"), str(ROOT / "src"), str(ROOT),
+    ))
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(subject_path), str(candidate_root)],
+        cwd=ROOT, env=env, capture_output=True, text=True, check=False, timeout=120,
+    )
+    test_case.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+    runner_line = next((line for line in result.stdout.splitlines()
+                        if line.startswith("REVIEWED_RUNNER=")), "")
+    test_case.assertEqual(
+        runner_line, "REVIEWED_RUNNER=" + str(
+            ROOT / "operations" / "infrastructure" /
+            "component_contract_endpoint_rehearsal_865.py"
+        ),
+    )
+    return json.loads(result.stdout.splitlines()[-1])
+
+
+def _extract_historical_candidate(destination: Path) -> Path:
+    candidate = destination / _HISTORICAL_SHA
+    candidate.mkdir(parents=True)
+    raw = subprocess.check_output(["git", "archive", _HISTORICAL_SHA], cwd=ROOT)
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        archive.extractall(candidate)
+    (candidate / "INSTALLED_COMMIT").write_text(_HISTORICAL_SHA + "\n")
+    return candidate
+
+
 class CandidateEndpointRehearsalTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(os, "geteuid"), "Linux candidate runner only")
     def test_all_endpoint_bindings_resolve_to_reviewed_source(self):
@@ -142,11 +183,12 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
         selected, artifact, subject = _protected_inputs()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            candidate_root = _extract_historical_candidate(root / "candidate")
             path = root / "subject.json"
             path.write_bytes(json.dumps(subject, sort_keys=True, separators=(",", ":"))
                             .encode("ascii"))
             path.chmod(0o600)
-            proof = rehearsal.run(path, candidate_root=ROOT.resolve())
+            proof = _run_historical_reviewed_runner(path, candidate_root, self)
             run_id = "20261217T010203Z_abcdef1234"
             run_path = root / "runs" / (run_id + ".json")
             receipt_path = Path(
@@ -252,8 +294,12 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
             ["git", "cat-file", "-e", commit + "^{commit}"], cwd=ROOT,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         ).returncode == 0
-        if not available:
-            self.skipTest("historical Git object unavailable in shallow checkout")
+        self.assertTrue(available, "historical candidate object must be fetched by CI")
+        self.assertEqual(
+            subprocess.check_output(["git", "rev-parse", commit + "^{tree}"], cwd=ROOT)
+            .decode("ascii").strip(),
+            "6769fcf7093c1627051b6b396fca2c98ea3896ae",
+        )
         raw = subprocess.check_output(
             ["git", "archive", commit], cwd=ROOT,
         )
@@ -275,10 +321,77 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
                      and any(isinstance(target, ast.Name) and target.id == "_FILES"
                              for target in node.targets))
         manifest = ast.literal_eval(files)
+        self.assertEqual(len(manifest), 13)
+        self.assertTrue(all(
+            any(name == path or name.startswith(path.rstrip("/") + "/") for name in names)
+            for path in manifest
+        ))
         self.assertNotIn("operations/infrastructure/component_contract_endpoint_rehearsal_865.py",
                          manifest)
         self.assertNotIn("tests/test_component_contract_endpoint_rehearsal_865.py",
                          manifest)
+
+    @unittest.skipUnless(hasattr(os, "geteuid"), "Linux candidate runner only")
+    def test_existing_archive_accepts_current_reviewed_runner_and_subject(self):
+        import p90_causal_candidate_archive_865 as archive
+
+        candidate_sha = "9a4ab718ef4e94ca3df5cb3554744085d88c2122"
+        reviewed_main = "d" * 40
+        observed = {}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            parent = root / "candidate"
+            parent.mkdir()
+            candidate = parent / candidate_sha
+            candidate.mkdir()
+            runs = parent / "runs"
+            runs.mkdir()
+            subject = runs / "subject.json"
+            subject.write_bytes(b"{}")
+            subject.chmod(0o600)
+            reviewed_root = root / "reviewed"
+            reviewed_root.mkdir()
+
+            def checked(command, **_kwargs):
+                return reviewed_main if command[3] == "rev-parse" else ""
+
+            def fake_candidate(candidate_root, sha, run_id, **kwargs):
+                observed.update({"candidate": candidate_root, "sha": sha, **kwargs})
+                (runs / (run_id + ".preflight.log")).write_bytes(b"actual reviewed runner log")
+
+            geteuid_calls = 0
+
+            def geteuid():
+                nonlocal geteuid_calls
+                geteuid_calls += 1
+                return 107 if geteuid_calls == 1 else 0
+
+            with (
+                patch.object(archive, "_PARENT", parent),
+                patch.object(archive, "_REVIEWED_SOURCE", reviewed_root),
+                patch.object(archive, "_path_owned"),
+                patch.object(archive, "_checked", side_effect=checked),
+                patch.object(archive, "_legacy_receipt", return_value=runs / "prior.json"),
+                patch.object(archive, "_require_stopped_test_cluster"),
+                patch.object(archive, "_verify_existing_archive"),
+                patch.object(archive, "_verify_rehearsed_source_bytes"),
+                patch.object(archive, "_inventory_digest", return_value="a" * 64),
+                patch.object(archive, "_seal_archive_file"),
+                patch.object(archive, "_run_candidate", side_effect=fake_candidate),
+                patch.object(archive.os, "geteuid", side_effect=geteuid),
+            ):
+                status = archive.run(
+                    candidate_sha, reviewed_main=reviewed_main,
+                    existing_receipt="b" * 64, directed_subject=str(subject),
+                )
+
+        self.assertEqual(status, 0)
+        self.assertEqual(observed["candidate"], candidate)
+        self.assertEqual(observed["sha"], candidate_sha)
+        self.assertEqual(observed["directed_subject"], subject)
+        self.assertEqual(observed["reviewed_runner_root"], reviewed_root)
+        self.assertEqual(observed["reviewed_runner_commit"], reviewed_main)
+        self.assertTrue(observed["rebuild_venv"])
 
     @unittest.skipUnless(hasattr(os, "geteuid"), "Linux candidate runner only")
     def test_subject_is_canonical_and_private(self):
