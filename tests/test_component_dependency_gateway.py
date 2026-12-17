@@ -190,6 +190,7 @@ def _gateway_transition_fixture(new=True, stopped_rollback=False):
     initial = dict(hashes[before])
     if stopped_rollback:
         initial["prearm"] = hashes["prior"]["prearm"]
+        initial["operator"] = hashes["prior"]["operator"]
         initial["deploy"] = hashes["prior"]["deploy"]
     snapshot = {"kind": "STOPPED" if stopped_rollback else "RUNNING",
                 "process": None if stopped_rollback else {"pid": 100}, "members": initial}
