@@ -284,7 +284,7 @@ def test_target_selection_is_allowlisted() -> None:
     with pytest.raises(runner.RunnerBlocked, match="TARGET_NOT_ALLOWLISTED"):
         runner._target_paths("tests/test_dev_test_runner.py")
     assert runner._target_paths("devtest-control") == [
-        "tests/test_dev_test_runner.py::test_exit_zero_with_failure_evidence"
+        "tests/test_dev_test_runner.py::test_exit_zero_with_failure_evidence_is_rejected"
     ]
 
 

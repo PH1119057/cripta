@@ -125,7 +125,7 @@ TARGETS = {
     "component-registry-schema": ["tests/test_component_registry_schema.py"],
     "component-release-plan": ["tests/test_component_release_plan.py"],
     "devtest-control": [
-        "tests/test_dev_test_runner.py::test_exit_zero_with_failure_evidence",
+        "tests/test_dev_test_runner.py::test_exit_zero_with_failure_evidence_is_rejected",
     ],
 }
 
