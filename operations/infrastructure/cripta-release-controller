@@ -1810,10 +1810,17 @@ def _run_reviewed_job(raw: bytes, key: str, *, target: str, target_tree: str,
                     execution_source = source_gate
             elif intent.purpose in COMPONENT_RECOVERY_PURPOSES:
                 # Component jobs use the separately verified current source
-                # identity. If a prior worker response was lost, reconcile its
+                # identity. The management-only recovery above repairs the
+                # controller transport; it is not a component execution
+                # closure and must never be passed to the component worker.
+                # Keep the original request/claim identity, but execute from
+                # the exact current reviewed tree already admitted by the
+                # caller. If a prior worker response was lost, reconcile its
                 # retained claim first; bind the next execution generation only
                 # after that intent has a durable receipt. The legacy read-only
                 # recovery tables do not describe component execution.
+                _check_pinned_component_source(target, target_tree, job_scope=True)
+                source_gate = execution_source = (target, target_tree)
                 component_recovery_deferred = state == "OUTCOME_UNPROVEN"
                 if not component_recovery_deferred:
                     _bind_component_execution_generation(
