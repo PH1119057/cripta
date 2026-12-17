@@ -503,6 +503,24 @@ def _prior_operator_binding(
     return read_file(path, 0, 0o600, dep.digest(installed))
 
 
+def _verify_gateway_rollback_checkpoint(
+    root: Path, manifest: bytes, bindings: dict[str, bytes],
+    *, legacy_prior_operator_sha256: str | None,
+) -> None:
+    """Verify a legacy bind checkpoint without materializing its old operator."""
+    operator = root / "prior.operator"
+    if operator.exists() or operator.is_symlink():
+        host._verify_rollback_checkpoint(root, manifest, bindings)
+        return
+    need(legacy_prior_operator_sha256 is not None,
+         "LEGACY_PRIOR_OPERATOR_CHECKPOINT_SCOPE")
+    need(dep.digest(bindings["prior.operator"]) == legacy_prior_operator_sha256,
+         "LEGACY_PRIOR_OPERATOR_CHECKPOINT_DIGEST")
+    retained = {name: value for name, value in bindings.items()
+                if name != "prior.operator"}
+    host._verify_rollback_checkpoint(root, manifest, retained)
+
+
 @dataclass(frozen=True)
 class GatewaySuccessor:
     plan: dict[str, Any]
@@ -592,13 +610,18 @@ def successor_inputs(
             "cohort": meta["global_cohort"], "manifest_sha256": dep.digest(prior_manifest),
             "restart_python_sha256": meta["python_sha256"]}
 
+    legacy_prior_operator_sha256 = prior_plan.get("prior_operator_sha256")
+
     def verify_prior() -> None:
         need(host._read_evidence(journal, 8 * 1024 * 1024) == journal_raw
              and read_file(old / _MANIFEST, gid, 0o440) == prior_manifest
              and read_file(old / _RETAINED, gid, 0o440) == historical
              and tree(old, gid) == (meta["tree_sha256"], meta["tree_entries"]),
              "SUCCESSOR_PRIOR_DRIFT")
-        host._verify_rollback_checkpoint(backup, proof, old_bindings)
+        _verify_gateway_rollback_checkpoint(
+            backup, proof, old_bindings,
+            legacy_prior_operator_sha256=legacy_prior_operator_sha256,
+        )
 
     verify_prior()
     manifest, _ = prepare_artifact(

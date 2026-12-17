@@ -140,6 +140,27 @@ def test_legacy_predecessor_operator_reattestation_is_read_only(monkeypatch, tmp
     assert not (backup / "prior.operator").exists()
 
 
+def test_legacy_checkpoint_reattestation_omits_missing_operator(monkeypatch, tmp_path):
+    backup = tmp_path / "legacy-bind"
+    backup.mkdir()
+    operator = b"#!/bin/sh\nexit 0\n"
+    bindings = {"prior.operator": operator, "prior.service": b"service"}
+    calls = []
+
+    monkeypatch.setattr(
+        adapter.host, "_verify_rollback_checkpoint",
+        lambda root, manifest, retained: calls.append((root, manifest, retained)),
+    )
+
+    adapter._verify_gateway_rollback_checkpoint(
+        backup, b"manifest", bindings,
+        legacy_prior_operator_sha256=hashlib.sha256(operator).hexdigest(),
+    )
+
+    assert calls == [(backup, b"manifest", {"prior.service": b"service"})]
+    assert not (backup / "prior.operator").exists()
+
+
 def test_gateway_repeated_sealed_dashboard_binding_preserves_exact_template():
     template = (ROOT / adapter._DASH_TEMPLATE).read_bytes()
     prior = unit_bytes(template, PRIOR, BUNDLE, dashboard=True)
