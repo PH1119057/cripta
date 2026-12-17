@@ -29,6 +29,7 @@ import time
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 _SANDBOX_SOURCE = Path("/data/cripta/devtest-001")
@@ -72,7 +73,9 @@ PROD_CANDIDATE = Path("/data/cripta/research/testenvs/p90_causal_candidate_865")
 PROD_PG = Path("/data/cripta/research/testenvs/p90_causal_pg16")
 REVIEWED_SOURCE = Path("/srv/cripta/source_checkout")
 
-PROFILES = {
+JsonObject = dict[str, Any]
+
+PROFILES: dict[str, JsonObject] = {
     "codex002-baseline": {
         "kind": "candidate_archive",
         "expected_failure": "CANDIDATE_PRIOR_RECEIPT_IDENTITY",
@@ -155,6 +158,34 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _geteuid() -> int:
+    getter = getattr(os, "geteuid", None)
+    if not callable(getter):
+        raise RunnerBlocked("UNIX_IDENTITY_UNAVAILABLE")
+    return int(getter())
+
+
+def _getegid() -> int:
+    getter = getattr(os, "getegid", None)
+    if not callable(getter):
+        raise RunnerBlocked("UNIX_IDENTITY_UNAVAILABLE")
+    return int(getter())
+
+
+def _chown(path: str | Path, uid: int, gid: int, **kwargs: Any) -> None:
+    chown = getattr(os, "chown", None)
+    if not callable(chown):
+        raise RunnerBlocked("UNIX_OWNERSHIP_API_UNAVAILABLE")
+    chown(path, uid, gid, **kwargs)
+
+
+def _fwalk(*args: Any, **kwargs: Any) -> Any:
+    fwalk = getattr(os, "fwalk", None)
+    if not callable(fwalk):
+        raise RunnerBlocked("UNIX_RECURSION_API_UNAVAILABLE")
+    return fwalk(*args, **kwargs)
+
+
 def _git_blob_sha(data: bytes) -> str:
     header = f"blob {len(data)}\0".encode("ascii")
     return hashlib.sha1(header + data).hexdigest()
@@ -167,7 +198,7 @@ def _json(path: Path, value: object, *, mode: int = 0o640) -> None:
     os.replace(tmp, path)
 
 
-def _read_json(path: Path) -> dict:
+def _read_json(path: Path) -> JsonObject:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError) as exc:
@@ -178,7 +209,7 @@ def _read_json(path: Path) -> dict:
 
 
 def _owner_id(value: str | None = None) -> str:
-    candidate = value or os.environ.get("SUDO_UID") or ("uid:" + str(os.geteuid()))
+    candidate = value or os.environ.get("SUDO_UID") or ("uid:" + str(_geteuid()))
     if not OWNER_ID.fullmatch(candidate):
         raise RunnerBlocked("OWNER_ID_INVALID")
     return candidate
@@ -206,7 +237,7 @@ def _resource_gate() -> dict[str, int]:
             "memory_available_bytes": available}
 
 
-def _lock_payload(run_id: str) -> dict | None:
+def _lock_payload(run_id: str) -> JsonObject | None:
     if not LOCK.exists():
         return None
     try:
@@ -232,7 +263,7 @@ def _acquire_lock(run_id: str, owner_id: str) -> None:
     with os.fdopen(fd, "w", encoding="utf-8") as stream:
         json.dump(payload, stream, sort_keys=True)
         stream.write("\n")
-    os.chown(LOCK, ACTOR, GROUP)
+    _chown(LOCK, ACTOR, GROUP)
 
 
 def _release_lock(run_id: str) -> None:
@@ -287,13 +318,13 @@ def _classify_control(
 
 
 def _root_only() -> None:
-    if os.geteuid() != 0:
+    if _geteuid() != 0:
         raise RunnerBlocked("TRUSTED_LAUNCHER_ROOT_REQUIRED")
     _validate_trusted_launcher(TRUSTED)
 
 
 def _actor_only() -> None:
-    if os.geteuid() != ACTOR:
+    if _geteuid() != ACTOR:
         raise RunnerBlocked("DEV_TEST_ACTOR_MISMATCH")
     _validate_trusted_launcher(TRUSTED)
 
@@ -361,7 +392,7 @@ def _ensure_root() -> None:
         WHEELHOUSE, TOOLING_VENV,
     ):
         _private_dir(path)
-        os.chown(path, ACTOR, GROUP)
+        _chown(path, ACTOR, GROUP)
 
 
 def _chown_tree(path: Path, uid: int = ACTOR, gid: int = GROUP) -> None:
@@ -371,15 +402,15 @@ def _chown_tree(path: Path, uid: int = ACTOR, gid: int = GROUP) -> None:
     if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
         raise RunnerBlocked("SYMLINK_SAFE_RECURSION_UNAVAILABLE")
     try:
-        for _dirpath, dirnames, filenames, dirfd in os.fwalk(
+        for _dirpath, dirnames, filenames, dirfd in _fwalk(
             path, topdown=True, follow_symlinks=False,
         ):
             for name in (*dirnames, *filenames):
                 info = os.lstat(name, dir_fd=dirfd)
                 if stat.S_ISLNK(info.st_mode):
                     raise RunnerBlocked("SYMLINK_TREE_DENIED:" + name)
-                os.chown(name, uid, gid, dir_fd=dirfd, follow_symlinks=False)
-            os.chown(".", uid, gid, dir_fd=dirfd, follow_symlinks=False)
+                _chown(name, uid, gid, dir_fd=dirfd, follow_symlinks=False)
+            _chown(".", uid, gid, dir_fd=dirfd, follow_symlinks=False)
     except OSError as exc:
         raise RunnerBlocked("OWNERSHIP_TREE_UPDATE_FAILED") from exc
 
@@ -405,7 +436,7 @@ def _chmod_tree(path: Path, *, root_mode: int, dir_mode: int, file_mode: int) ->
     if path.is_symlink() or not path.is_dir():
         raise RunnerBlocked("MODE_ROOT_INVALID")
     try:
-        for dirpath, dirnames, filenames, dirfd in os.fwalk(
+        for dirpath, dirnames, filenames, dirfd in _fwalk(
             path, topdown=True, follow_symlinks=False,
         ):
             os.chmod(
@@ -432,7 +463,7 @@ def _relative_member(name: str) -> str:
     return rel
 
 
-def _validate_manifest(manifest: dict) -> None:
+def _validate_manifest(manifest: JsonObject) -> None:
     if manifest.get("schema") != 1:
         raise RunnerBlocked("SNAPSHOT_SCHEMA_UNKNOWN")
     for key in ("source_commit", "source_tree", "package_sha256"):
@@ -469,7 +500,7 @@ def _validate_manifest(manifest: dict) -> None:
             raise RunnerBlocked("SNAPSHOT_CHANGED_FILE_NOT_IN_INVENTORY")
 
 
-def _extract_safe(archive: Path, manifest: dict, destination: Path) -> None:
+def _extract_safe(archive: Path, manifest: JsonObject, destination: Path) -> None:
     expected = {str(item["path"]): item["blob"] for item in manifest["files"]}
     destination.mkdir(mode=0o700)
     payload = destination / "payload"
@@ -695,7 +726,7 @@ def boundary_check() -> dict[str, object]:
     }
 
 
-def _snapshot_manifest_sha_proven(manifest: dict) -> bool:
+def _snapshot_manifest_sha_proven(manifest: JsonObject) -> bool:
     tooling = manifest.get("tooling")
     source_commit = manifest.get("source_commit")
     expected = tooling.get("snapshot_manifest_sha256") if isinstance(tooling, dict) else None
@@ -709,7 +740,7 @@ def _snapshot_manifest_sha_proven(manifest: dict) -> bool:
         return False
 
 
-def _shared_tooling_identity(manifest: dict) -> dict | None:
+def _shared_tooling_identity(manifest: JsonObject) -> JsonObject | None:
     tooling = manifest.get("tooling")
     if not isinstance(tooling, dict):
         return None
@@ -717,7 +748,7 @@ def _shared_tooling_identity(manifest: dict) -> dict | None:
             if key != "snapshot_manifest_sha256"}
 
 
-def _prior_gate_proven(manifest: dict) -> bool:
+def _prior_gate_proven(manifest: JsonObject) -> bool:
     prior_run_id = manifest.get("prior_run_id")
     if not isinstance(prior_run_id, str):
         return False
@@ -872,7 +903,7 @@ def _lock_marker_applies(marker: str) -> bool:
     raise RunnerBlocked("TOOLING_LOCK_MARKER_UNSUPPORTED:" + marker)
 
 
-def _tooling_identity(requirements: list[str]) -> dict:
+def _tooling_identity(requirements: list[str]) -> JsonObject:
     python = TOOLING_VENV / "bin/python"
     if not python.is_file() or python.is_symlink():
         raise RunnerBlocked("TOOLING_VENV_MISSING")
@@ -913,7 +944,7 @@ def _tooling_identity(requirements: list[str]) -> dict:
     return identity
 
 
-def _prepare_tooling(payload: Path) -> dict:
+def _prepare_tooling(payload: Path) -> JsonObject:
     """Build the locked DEV/TEST venv outside the tested child process."""
     _root_only()
     lockfile = payload / "uv.lock"
@@ -962,7 +993,7 @@ def _prepare_tooling(payload: Path) -> dict:
         identity["lock_sha256"] = lock_sha
         identity["requirements"] = requirements
         _json(marker, identity, mode=0o640)
-        os.chown(marker, ACTOR, GROUP)
+        _chown(marker, ACTOR, GROUP)
         return identity
     finally:
         if temporary.exists():
@@ -975,7 +1006,7 @@ def _target_paths(target: str | None) -> list[str]:
     return list(TARGETS[target])
 
 
-def _selected_paths(profile: str, metadata: dict, target: str | None) -> list[str]:
+def _selected_paths(profile: str, metadata: JsonObject, target: str | None) -> list[str]:
     changed = metadata.get("changed_files")
     inventory = {str(item["path"]) for item in metadata.get("files", [])}
     if not isinstance(changed, list) or any(not isinstance(path, str) for path in changed):
@@ -998,9 +1029,9 @@ def _selected_paths(profile: str, metadata: dict, target: str | None) -> list[st
     return []
 
 
-def _isolation_probe(run_dir: Path, payload: Path) -> dict:
-    result: dict[str, object] = {"uid": os.geteuid(), "gid": os.getegid()}
-    if os.geteuid() != ACTOR:
+def _isolation_probe(run_dir: Path, payload: Path) -> JsonObject:
+    result: JsonObject = {"uid": _geteuid(), "gid": _getegid()}
+    if _geteuid() != ACTOR:
         raise RunnerBlocked("ISOLATION_UID_MISMATCH")
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1113,7 +1144,7 @@ def launch(
         "schema": 1, "kind": "DEV_TEST", "state": "LAUNCHING",
         "run_id": run_id, "profile": profile, "source_commit": snapshot,
         "source_tree": metadata["source_tree"],
-        "actor": {"uid": ACTOR, "gid": GROUP}, "hostname": os.uname().nodename,
+        "actor": {"uid": ACTOR, "gid": GROUP}, "hostname": platform.node(),
         "started_at_utc": _now(), "owner_id": owner, "expected_candidate": HISTORICAL,
         "reviewed_main": reviewed_main, "prior_receipt_sha256": PRIOR_RECEIPT,
         "target": target, "target_paths": _target_paths(target) if target else [],
@@ -1369,10 +1400,10 @@ def child(run_id: str) -> int:
     return 0 if state in {"CONTROL_PASS", "PASS"} else 2
 
 
-def status(run_id: str) -> dict:
+def status(run_id: str) -> JsonObject:
     _safe_run_id(run_id)
     run_dir = RUNS / run_id
-    result = {"run_id": run_id, "path": str(run_dir)}
+    result: JsonObject = {"run_id": run_id, "path": str(run_dir)}
     for name in ("manifest.json", "isolation.json", "receipt.json"):
         path = run_dir / name
         if path.is_file():
@@ -1401,7 +1432,7 @@ def status(run_id: str) -> dict:
     return result
 
 
-def _owned_manifest(run_id: str, owner_id: str) -> tuple[Path, dict]:
+def _owned_manifest(run_id: str, owner_id: str) -> tuple[Path, JsonObject]:
     _root_only()
     _safe_run_id(run_id)
     owner = _owner_id(owner_id)
