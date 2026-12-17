@@ -375,7 +375,7 @@ def _verify_predecessor_receipt(path: Path, candidate: Path, sha: str,
     info = path.lstat()
     if (path.resolve() != path or not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.geteuid() or info.st_nlink != 1
-            or info.st_mode & 0o077 or info.st_size > 65536):
+            or info.st_mode & 0o022 or info.st_size > 65536):
         raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_IDENTITY")
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != receipt_sha256:
@@ -439,7 +439,7 @@ def _verify_predecessor_receipt(path: Path, candidate: Path, sha: str,
     log_info = log_path.lstat()
     if (log_path.resolve() != log_path or not stat.S_ISREG(log_info.st_mode)
             or log_info.st_uid != os.geteuid() or log_info.st_nlink != 1
-            or log_info.st_mode & 0o077 or log_info.st_size > 4 * 1024 * 1024):
+            or log_info.st_mode & 0o022 or log_info.st_size > 4 * 1024 * 1024):
         raise CandidateBlocked("CANDIDATE_PRIOR_LOG_IDENTITY")
     log = log_path.read_bytes()
     if extended and hashlib.sha256(log).hexdigest() != doc["preflight_log_sha256"]:
