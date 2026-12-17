@@ -100,8 +100,8 @@ def test_historical_compatibility_accepts_recorded_reader_roots(
     root = tmp_path
     reader = "src/bybit_workbench/market_data/entry_publication_reader.py"
     roots = {}
-    for label in (*probe.ROOTS, "GATEWAY"):
-        path = root / ("a" * 40 if label != "GATEWAY" else "b" * 40)
+    for index, label in enumerate((*probe.ROOTS, "GATEWAY"), start=1):
+        path = root / f"{index:040x}"
         (path / reader).parent.mkdir(parents=True)
         (path / reader).write_bytes(b"historical-reader")
         roots[label] = path
