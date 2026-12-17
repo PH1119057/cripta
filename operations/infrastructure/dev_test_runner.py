@@ -1234,7 +1234,7 @@ def launch(
         "--setenv=DEV_TEST_SANDBOX_TOOLING_VENV=/data/cripta/research/devtest/dev-env-001/tooling-venv",
         "--setenv=DEV_TEST_TRUSTED_LAUNCHER=" + str(TRUSTED_CHILD),
     ))
-    command.extend((str(TRUSTED), "child", "--run-id", run_id))
+    command.extend((str(TRUSTED_CHILD), "child", "--run-id", run_id))
     result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=30)
     if result.returncode:
         manifest["state"] = "LAUNCH_FAILED"
