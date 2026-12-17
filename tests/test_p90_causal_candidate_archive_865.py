@@ -7,7 +7,10 @@ import pytest
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid"), reason="Unix actor contract")
-def test_reconstructed_predecessor_accepts_actor_owned_read_only_group_mode(tmp_path):
+@pytest.mark.parametrize("include_reviewed_marker", (True, False))
+def test_reconstructed_predecessor_accepts_legacy_and_current_log_formats(
+    tmp_path, include_reviewed_marker,
+):
     runner = importlib.import_module("p90_causal_candidate_archive_865")
     candidate_sha = "9a4ab718ef4e94ca3df5cb3554744085d88c2122"
     reviewed_main = "a" * 40
@@ -15,11 +18,12 @@ def test_reconstructed_predecessor_accepts_actor_owned_read_only_group_mode(tmp_
     run_id = "20261217T061915Z_4a057d7e33"
     receipt_path = tmp_path / (run_id + ".json")
     log_path = tmp_path / (run_id + ".preflight.log")
-    log = (
+    reviewed = (
         b"P90_REVIEWED_REHEARSAL_TOOLING=PASS commit="
-        + reviewed_main.encode("ascii")
-        + b"\nP90_CANDIDATE_PREFLIGHT=PASS_OFFLINE_ARCHIVE_C0_C1_C2_SQL\n"
+        + reviewed_main.encode("ascii") + b"\n"
+        if include_reviewed_marker else b""
     )
+    log = reviewed + b"P90_CANDIDATE_PREFLIGHT=PASS_OFFLINE_ARCHIVE_C0_C1_C2_SQL\n"
     receipt = {
         "candidate_root": str(candidate),
         "exchange_mutation": False,

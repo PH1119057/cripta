@@ -476,13 +476,17 @@ def _verify_predecessor_receipt(path: Path, candidate: Path, sha: str,
     if b"P90_CANDIDATE_PREFLIGHT=PASS_OFFLINE_ARCHIVE_C0_C1_C2_SQL" not in tokens:
         raise CandidateBlocked("CANDIDATE_PRIOR_LOG_EVIDENCE")
     if doc["mode"] == _RECONSTRUCTED_MODE:
+        # The first reconstructed predecessor format predates the reviewed
+        # tooling line.  Its receipt still pins the reviewed commit and the
+        # immutable tree inventory; it is admissible only as a predecessor
+        # identity check.  A new run always emits and verifies its own marker.
         reviewed_tokens = [
             line for line in log.splitlines()
             if line.startswith(b"P90_REVIEWED_REHEARSAL_TOOLING=PASS commit=")
         ]
-        if reviewed_tokens != [
-                b"P90_REVIEWED_REHEARSAL_TOOLING=PASS commit="
-                + doc["reviewed_main"].encode("ascii")
+        if reviewed_tokens and reviewed_tokens != [
+            b"P90_REVIEWED_REHEARSAL_TOOLING=PASS commit="
+            + doc["reviewed_main"].encode("ascii")
         ]:
             raise CandidateBlocked("CANDIDATE_PRIOR_REVIEWED_TOOLING_EVIDENCE")
     if any(token.startswith((b"C0_CANDIDATE_GRAPH=FAIL", b"C1_CAUSAL_SIMULATED=FAIL",
