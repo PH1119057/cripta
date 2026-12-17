@@ -30,8 +30,8 @@ from bybit_workbench.component_compatibility_registry import (  # noqa: E402
 )
 
 if hasattr(os, "geteuid"):
-    import p90_causal_candidate_archive_865 as archive  # noqa: E402
     import component_registry_backfill as backfill  # noqa: E402
+    import p90_causal_candidate_archive_865 as archive  # noqa: E402
 
 
 def _subject():
