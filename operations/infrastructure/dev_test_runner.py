@@ -511,7 +511,9 @@ def _extract_safe(archive: Path, manifest: JsonObject, destination: Path) -> Non
     expected = {str(item["path"]): item["blob"] for item in manifest["files"]}
     destination.mkdir(mode=0o700)
     payload = destination / "payload"
-    payload.mkdir(mode=0o555)
+    # Extraction is performed by the unprivileged DEV/TEST actor; lock the
+    # tree down only after every member and blob hash has been verified.
+    payload.mkdir(mode=0o700)
     with tarfile.open(archive, mode="r:") as tar:
         members = tar.getmembers()
         actual: set[str] = set()
@@ -521,14 +523,14 @@ def _extract_safe(archive: Path, manifest: JsonObject, destination: Path) -> Non
             rel = _relative_member(member.name)
             if member.isdir():
                 if rel:
-                    (payload / rel).mkdir(mode=0o555, parents=True, exist_ok=True)
+                    (payload / rel).mkdir(mode=0o700, parents=True, exist_ok=True)
                 continue
             if not member.isfile() or member.issym() or member.islnk() or member.isdev():
                 raise RunnerBlocked("SNAPSHOT_SPECIAL_FILE_DENIED")
             if rel in actual or rel not in expected:
                 raise RunnerBlocked("SNAPSHOT_FILE_SET_MISMATCH")
             target = payload / rel
-            target.parent.mkdir(mode=0o555, parents=True, exist_ok=True)
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             source = tar.extractfile(member)
             if source is None:
                 raise RunnerBlocked("SNAPSHOT_FILE_READ_FAILED")
