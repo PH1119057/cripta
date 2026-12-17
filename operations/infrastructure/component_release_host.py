@@ -4267,13 +4267,15 @@ def _preinitial_callbacks(
 
 def _run_preinitial_successor_locked(
     raw: bytes, selection: dict[str, Any], prepared: bytes, plan: dict[str, Any], *,
-    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    reviewed_main: str, request_reviewed_main: str | None = None,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
     state_root: Path, backup_root: Path, lock_path: Path, lock_fd: int,
     actuate: Callable[..., str],
 ) -> str:
     """Locked prerequisite only: never prepare/activate a registry generation."""
     from dataclasses import asdict
 
+    request_main = request_reviewed_main or reviewed_main
     key = _hash(raw)
     component = plan["component"]
     boot = Path("/proc/sys/kernel/random/boot_id")
@@ -4317,7 +4319,7 @@ def _run_preinitial_successor_locked(
     _need(not resume or (os.path.lexists(journal) and os.path.lexists(backup)),
           "PREINITIAL_ACTIVATION_OUTCOME_RECONCILE")
     if _JOB_ACTIVATION_RECONCILE.get():
-        _require_job_activation_journal(raw, journal, backup, reviewed_main)
+        _require_job_activation_journal(raw, journal, backup, request_main)
     with module._pinned_preinitial_inventory(state_root, backup_root):
         _load_registry_shadow_verifiers(
             reviewed_main, git_bytes, source_check, state_root, lock_path, lock_fd,
@@ -4401,7 +4403,7 @@ def _run_preinitial_successor_locked(
             _need(journal_info.st_gid == 0 and stat.S_IMODE(journal_info.st_mode) == 0o600,
                   "JOB_ACTIVATION_JOURNAL_MODE")
             stored = anchor.read(journal, 16 * 1024 * 1024, expected=journal_info)
-            key = _job_activation_journal_outcome(raw, stored, result, plan, reviewed_main)
+            key = _job_activation_journal_outcome(raw, stored, result, plan, request_main)
         guard()
         capture(raw, result, key)
     return result
@@ -4467,7 +4469,8 @@ def _registry_successor_evidence(
 
 def _run_registry_successor_locked(
     raw: bytes, selection: dict[str, Any], prepared: bytes, plan: dict[str, Any], *,
-    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    reviewed_main: str, request_reviewed_main: str | None = None,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
     state_root: Path, backup_root: Path, lock_path: Path, lock_fd: int,
     evidence: Callable[..., Any], actuate: Callable[..., str],
 ) -> str:
@@ -4476,6 +4479,7 @@ def _run_registry_successor_locked(
     Trusted controller code independently attests the reviewed graph and
     physical readback. The request cannot substitute a plan or a writer.
     """
+    request_main = request_reviewed_main or reviewed_main
     source_check()
     receipt_path = state_root / ("successor-" + _hash(prepared) + ".json")
     info = _protected(receipt_path)

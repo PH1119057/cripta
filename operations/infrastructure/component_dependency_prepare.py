@@ -5631,6 +5631,7 @@ def activate_sealed_successor(
         ) -> str:
             return _activate_sealed_successor_locked(
                 raw, selection, prepared, plan, dependency=dependency, reviewed_main=reviewed_main,
+                request_reviewed_main=request_reviewed_main,
                 git_bytes=git_bytes, reviewed_check=reviewed_check, state_root=state_root,
                 backup_root=backup_root, ordinary_compatibility=compatibility,
                 observer_admission=admission,
@@ -5643,7 +5644,8 @@ def activate_sealed_successor(
                   and not _registry_transition_required(state_root, raw),
                   "SUCCESSOR_PREINITIAL_AUTHORITY_SCOPE")
             return _run_preinitial_successor_locked(
-                raw, selection, prepared, plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                raw, selection, prepared, plan, reviewed_main=reviewed_main,
+                request_reviewed_main=request_reviewed_main, git_bytes=git_bytes,
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
                 lock_path=lock_path, lock_fd=fd, actuate=actuate,
             )
@@ -5657,7 +5659,8 @@ def activate_sealed_successor(
                   and (plan["component"] not in _SUCCESSOR_ADDITIONAL_SOURCES
                        or _file_successor_plan(plan)), "SUCCESSOR_REGISTRY_LEGACY_SCOPE")
             return _run_registry_successor_locked(
-                raw, selection, prepared, plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
+                raw, selection, prepared, plan, reviewed_main=reviewed_main,
+                request_reviewed_main=request_reviewed_main, git_bytes=git_bytes,
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
                 lock_path=lock_path, lock_fd=fd, evidence=registry_evidence, actuate=actuate,
             )
@@ -5680,7 +5683,8 @@ def activate_sealed_successor(
 
 def _activate_sealed_successor_locked(
     raw: bytes, selection: dict[str, Any], prepared: bytes, plan: dict[str, Any], *,
-    dependency: Path, reviewed_main: str, git_bytes: Callable[..., bytes],
+    dependency: Path, reviewed_main: str, request_reviewed_main: str | None = None,
+    git_bytes: Callable[..., bytes],
     reviewed_check: Callable[[], None], state_root: Path, backup_root: Path,
     ordinary_compatibility: Callable[[str, str, str], None] | None,
     observer_admission: Callable[..., dict[str, str]] | None,
@@ -5732,6 +5736,7 @@ def _activate_sealed_successor_locked(
         adapter = _load_gateway_dependency(reviewed_main, git_bytes, state_root)
         return str(adapter.activate_successor_locked(
             raw, selection, prepared, reviewed_main=reviewed_main, git_bytes=git_bytes,
+            request_reviewed_main=request_reviewed_main,
             source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
             dependency=dependency, compatibility_check=ordinary_compatibility,
         ))

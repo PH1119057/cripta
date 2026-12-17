@@ -5674,6 +5674,7 @@ def test_activation_recovery_uses_execution_identity_for_registry_loader(
         host._JOB_ACTIVATION_REQUEST_REVIEWED_MAIN.reset(identity_token)
 
     assert registry.call_args.kwargs["reviewed_main"] == execution_main
+    assert registry.call_args.kwargs["request_reviewed_main"] == request_main
     assert registry.call_args.kwargs["source_check"] is not None
 
 
