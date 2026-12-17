@@ -183,7 +183,10 @@ def _stop_exact_test_cluster_after_child_timeout() -> str:
         return "STOPPED_AND_VERIFIED"
 
 
-def _run_candidate(candidate: Path, sha: str, run_id: str, *, rebuild_venv: bool = False):
+def _run_candidate(candidate: Path, sha: str, run_id: str, *, rebuild_venv: bool = False,
+                   directed_subject: Path | None = None,
+                   reviewed_runner_root: Path | None = None,
+                   reviewed_runner_commit: str | None = None):
     python = candidate / ".venv/bin/python"
     lock = candidate / "operations/runtime/runtime_requirements.lock"
     if not lock.is_file() or lock.is_symlink():
@@ -215,14 +218,27 @@ def _run_candidate(candidate: Path, sha: str, run_id: str, *, rebuild_venv: bool
         k: v for k, v in os.environ.items()
         if not k.startswith("PG") and k not in {"PYTHONPATH", "PYTHONHOME"}
     }
-    env["PYTHONPATH"] = str(candidate) + ":" + str(candidate / "src")
+    roots = [candidate, candidate / "src"]
+    if reviewed_runner_root is not None:
+        roots.extend((reviewed_runner_root, reviewed_runner_root / "src"))
+    env["PYTHONPATH"] = ":".join(str(root) for root in roots)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    runner = (reviewed_runner_root or candidate) / (
+        "operations/infrastructure/p90_causal_release_preflight.py"
+    )
     command = [
         str(python), "-B",
-        str(candidate / "operations/infrastructure/p90_causal_release_preflight.py"),
+        str(runner),
         "--candidate-root", str(candidate), "--expected-commit", sha,
         "--staged-candidate",
     ]
+    if reviewed_runner_root is not None:
+        if reviewed_runner_commit is None or not _SHA.fullmatch(reviewed_runner_commit):
+            raise CandidateBlocked("REVIEWED_RUNNER_COMMIT_INVALID")
+        command.extend(("--runner-root", str(reviewed_runner_root),
+                        "--reviewed-runner-commit", reviewed_runner_commit))
+    if directed_subject is not None:
+        command.extend(("--directed-subject", str(directed_subject)))
     print("CANDIDATE_C0_C1_C2=RUNNING", flush=True)
     log_path = _PARENT / "runs" / (run_id + ".preflight.log")
     _path_owned(log_path.parent, create=True)
@@ -397,7 +413,8 @@ def _verify_existing_archive(repo: Path, candidate: Path, sha: str) -> None:
 
 
 def run(sha: str, reviewed_main: str | None = None, *,
-        runner_commit: str | None = None, existing_receipt: str | None = None) -> int:
+        runner_commit: str | None = None, existing_receipt: str | None = None,
+        directed_subject: str | None = None) -> int:
     started = datetime.now(UTC)
     run_id = started.strftime("%Y%m%dT%H%M%SZ") + "_" + uuid4().hex[:10]
     manifest = {
@@ -413,8 +430,12 @@ def run(sha: str, reviewed_main: str | None = None, *,
             raise CandidateBlocked("ACTOR_NOT_CRIPTA")
         if not _SHA.fullmatch(sha):
             raise CandidateBlocked("COMMIT_SHA_INVALID")
-        if (runner_commit is None) != (existing_receipt is None) or (
-                runner_commit is not None and reviewed_main is not None):
+        if directed_subject is not None and reviewed_main is None:
+            raise CandidateBlocked("DIRECTED_REHEARSAL_TOOLING_UNPINNED")
+        if ((existing_receipt is None and runner_commit is not None)
+                or (existing_receipt is not None
+                    and runner_commit is None and reviewed_main is None)
+                or (runner_commit is not None and reviewed_main is not None)):
             raise CandidateBlocked("CANDIDATE_REHEARSAL_MODE")
         repo = _REPO if reviewed_main is None else _REVIEWED_SOURCE
         if repo.resolve() != repo or not repo.is_dir():
@@ -439,6 +460,8 @@ def run(sha: str, reviewed_main: str | None = None, *,
             manifest["runner_commit"] = runner_commit
             manifest["prior_receipt_sha256"] = existing_receipt
             manifest["mode"] = "OFFLINE_EXACT_EXISTING_ARCHIVE_FRESH_REHEARSAL"
+        elif existing_receipt is not None:
+            manifest["prior_receipt_sha256"] = existing_receipt
         manifest["github_tree_inventory_sha256"] = _inventory_digest(repo, sha)
         _path_owned(_PARENT.parent)
         _path_owned(_PARENT, create=True)
@@ -467,7 +490,21 @@ def run(sha: str, reviewed_main: str | None = None, *,
                 print("CANDIDATE_EXISTING_ARCHIVE=VERIFIED_FRESH_TESTS_REQUIRED", flush=True)
             _verify_rehearsed_source_bytes(repo, candidate, sha)
             print("CANDIDATE_ARCHIVE_HASHES=PASS", flush=True)
-            _run_candidate(candidate, sha, run_id, rebuild_venv=existing_receipt is not None)
+            subject = Path(directed_subject).resolve() if directed_subject else None
+            reviewed_runner = _REVIEWED_SOURCE if reviewed_main is not None else None
+            if subject is not None:
+                info = subject.lstat()
+                subject_root = (_PARENT / "runs").resolve()
+                if (subject != Path(directed_subject)
+                        or not subject.is_relative_to(subject_root)
+                        or not subject.is_file()
+                        or info.st_uid != os.geteuid() or info.st_nlink != 1
+                        or info.st_mode & 0o077):
+                    raise CandidateBlocked("DIRECTED_SUBJECT_IDENTITY")
+            _run_candidate(candidate, sha, run_id, rebuild_venv=existing_receipt is not None,
+                           directed_subject=subject,
+                           reviewed_runner_root=reviewed_runner,
+                           reviewed_runner_commit=reviewed_main)
             _require_stopped_test_cluster()
             _verify_rehearsed_source_bytes(repo, candidate, sha)
             if _inventory_digest(repo, sha) != manifest["github_tree_inventory_sha256"]:
@@ -509,9 +546,11 @@ def main(argv=None):
     parser.add_argument("--reviewed-main")
     parser.add_argument("--runner-commit")
     parser.add_argument("--existing-receipt")
+    parser.add_argument("--directed-subject")
     options = parser.parse_args(argv)
     return run(options.expected_commit, options.reviewed_main,
-               runner_commit=options.runner_commit, existing_receipt=options.existing_receipt)
+               runner_commit=options.runner_commit, existing_receipt=options.existing_receipt,
+               directed_subject=options.directed_subject)
 
 
 if __name__ == "__main__":

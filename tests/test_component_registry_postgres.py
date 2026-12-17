@@ -1706,7 +1706,13 @@ def test_default_registry_route_full_scope_pg16(
                      for kind, rows in (("contract", subject["contracts"]),
                                         ("resolution", subject["affected_resolutions"]))
                      for row in rows]
-    endpoint_fixture = {"synthetic_test": "registry integration"}
+    endpoint_fixture = {
+        "synthetic_test": "registry integration",
+        "behavior": "ACTUAL_ISOLATED_ENDPOINT_PROBE",
+        "isolated_probe": {"endpoint_result": "PASS"},
+        "endpoint": {"module": "fixture", "symbol": "probe",
+                      "source": "fixture.py", "source_sha256": "0" * 64},
+    }
     proof = backfill._canonical({
         "subject": subject, "evidence_kind": "ISOLATED_ENDPOINT_TEST",
         "runtime_behavior_verified": False,

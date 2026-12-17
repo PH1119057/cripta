@@ -3879,6 +3879,14 @@ def verify_candidate_contract_rehearsal(
              "prod_db_changed", "prod_services_changed", "prod_symlink_changed",
              "exchange_mutation",
          )), "CANDIDATE_CONTRACT_REHEARSAL_IDENTITY")
+    reviewed = receipt.get("reviewed_main")
+    reviewed_tokens = [line for line in log_raw.splitlines()
+                       if line.startswith(b"P90_REVIEWED_REHEARSAL_TOOLING=PASS commit=")]
+    if receipt.get("mode") == "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL":
+        need(isinstance(reviewed, str) and _SHA.fullmatch(reviewed) is not None
+             and reviewed_tokens == [
+                 (b"P90_REVIEWED_REHEARSAL_TOOLING=PASS commit=" + reviewed.encode("ascii"))
+             ], "CANDIDATE_CONTRACT_REVIEWED_TOOLING")
     # The exact current archive runner executes the canonical 67-migration
     # lifecycle CI list. The obsolete 66 marker is not a current schema proof.
     # Only standalone output tokens count, not embedded JSON evidence strings.
@@ -3914,6 +3922,11 @@ def verify_candidate_contract_rehearsal(
         } and case["subject_sha256"] in expected and case["subject_sha256"] not in actual
              and isinstance(case["test_case"], str) and bool(case["test_case"])
              and isinstance(case["evidence"], dict) and bool(case["evidence"])
+             and case["evidence"].get("behavior") == "ACTUAL_ISOLATED_ENDPOINT_PROBE"
+             and isinstance(case["evidence"].get("isolated_probe"), dict)
+             and isinstance(case["evidence"].get("endpoint"), dict)
+             and isinstance(case["evidence"]["endpoint"].get("source_sha256"), str)
+             and _DIGEST.fullmatch(case["evidence"]["endpoint"]["source_sha256"]) is not None
              and digest(_canonical(case["evidence"])) == case["evidence_sha256"]
              and case["result"] == "PASS", "CANDIDATE_CONTRACT_ENDPOINT_CASE")
         actual.add(case["subject_sha256"])
