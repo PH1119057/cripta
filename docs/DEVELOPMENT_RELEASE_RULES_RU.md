@@ -4583,3 +4583,141 @@ physical PGDATA/socket/no-TCP/port/role/version/effective-actor evidence.
 Unmatched or busy cluster => `BLOCKED/UNKNOWN`, never guessed cleanup.
 The next candidate SHA must prove the new wrapper behavior by actual
 host execution before the offline full-schema gate can be marked green.
+
+
+## 60. Постоянная DEV/TEST-среда на robot — OWNER DECISION 2026-12-17 (DEV-ENV-001)
+
+### 60.1 Назначение и границы
+
+На robot допускается одна постоянная предварительная среда для проверки
+CORE до push/merge. Среда использует только существующего Unix-актёра
+`cripta` (UID 107, GID 109); новых пользователей/групп, DynamicUser,
+дополнительных production grants, изменений UID/GID/home/group membership
+создавать нельзя. CODEX-002 и его production Release Controller, claim,
+ledger, candidate archive, receipts, logs и directed subject остаются
+отдельным контуром и не получают mutation от DEV/TEST.
+
+Физический backing root среды на data-диске:
+
+```text
+/data/cripta/devtest-001/
+  devtest/dev-env-001/
+    staging/       immutable verified snapshots
+    runs/          per-run manifests, logs, receipts and temporary files
+    wheelhouse/    reviewed dependency wheels, read-only during tests
+  testenvs/
+    p90_causal_pg16/            disposable PGDATA/socket/logs/runs
+    p90_causal_candidate_865/  disposable copies of historical test inputs
+```
+
+В transient systemd namespace этот backing root виден только под
+контрактными путями:
+
+```text
+/data/cripta/research/devtest/dev-env-001/
+  staging/       immutable verified snapshots
+  runs/          per-run manifests, logs, receipts and temporary files
+  wheelhouse/    reviewed dependency wheels, read-only during tests
+/data/cripta/research/testenvs/
+  p90_causal_pg16/            disposable PGDATA/socket/logs/runs
+  p90_causal_candidate_865/  disposable copies of historical test inputs only
+```
+
+`/data/cripta` должен быть проверен через `findmnt` и `df` перед тяжёлым
+запуском. Свободное место, CPU, RAM, I/O pressure, run id и actor
+фиксируются в manifest. При нехватке места или ресурса запуск блокируется;
+общая очистка сервера запрещена. Очищаются только собственные завершённые
+DEV/TEST runs после проверки их identity.
+
+### 60.2 Trusted launcher и process isolation
+
+Единый launcher устанавливается root-owned по пути
+`/usr/local/libexec/cripta-devtest-launcher`. Он принимает только
+allowlisted profiles и exact SHA-идентифицированные staging directories;
+параметры sandbox нельзя получить из snapshot или передать как произвольную
+привилегированную команду. Snapshot считается данными до полной проверки
+package SHA, tree SHA, file inventory, blob hashes, отсутствия symlink,
+special file и path traversal.
+
+Launcher запускает проверяемый код только как `cripta` в transient systemd
+unit с проверяемыми ограничениями: `NoNewPrivileges`, `PrivateNetwork`,
+`RestrictAddressFamilies=AF_UNIX`, `ProtectSystem=strict`, `ProtectHome`,
+`InaccessiblePaths` для production/runtime/SSH/systemd/worktree paths,
+`ReadOnlyPaths` для snapshot, отдельные bind paths для disposable PG16 и
+fixture, `MemoryMax`, `CPUQuota`, `TasksMax`, `TimeoutStartSec`, `UMask` и
+пустой capability set. Тестовый процесс не получает production PGDATA,
+credentials, Exchange sockets, SSH-agent/keys, systemd control или доступ к
+изменению source mirror/release evidence. При недоказанной границе запуск
+непроверенного кода запрещён.
+
+Проверка изоляции обязана фактически подтвердить UID/GID, блокировку
+AF_INET, невозможность записи snapshot, недоступность production runtime и
+чистое окружение. Это доказательство sandbox, а не production acceptance.
+
+### 60.3 Snapshot delivery и runner contract
+
+Основной путь: локальный Git → `scripts/devtest_snapshot.ps1` → SSH с
+проверкой host key → staging на robot → exact inventory/hash verification →
+DEV/TEST run. Пакет содержит только tracked declared paths; локальные
+untracked files, `.git`, venv, caches, credentials и SSH data исключаются.
+До распаковки проверяются canonical relative paths, regular-file type и
+SHA-256 каждого файла. Несовпадение блокирует запуск.
+
+Runner поддерживает фиксированные profiles, один writer на общий resource,
+exclusive run lock, отдельные run/PGDATA/socket paths, durable manifest и
+reconciliation по `run_id` после разрыва SSH. Каждый receipt имеет
+`kind=DEV_TEST_RECEIPT`, exact source/tree SHA, tooling identity, actor,
+hostname, UTC, safe argv, cwd, import paths, Python/PG versions, limits,
+resource samples, exit code, reason, log SHA-256, isolation result и
+`release_evidence=false`. DEV/TEST receipt никогда не принимается как
+официальное release evidence или directed attestation.
+
+Минимальные профили CODEX-002: исходный `main` negative control и локальный
+неопубликованный `ef1ba4b1` positive-progress control. Исторический candidate
+остаётся `9a4ab718ef4e94ca3df5cb3554744085d88c2122`; runner и candidate
+identity разделяются. Первый контроль обязан воспроизводить
+`CANDIDATE_PRIOR_RECEIPT_IDENTITY` на receipt/log mode `0640`; исправленный
+профиль обязан пройти эту точку и сохранить следующий фактический отказ,
+если он есть. Профиль `codex002-c2` запускает исторический candidate из
+отдельной fixture с lock-installed `.venv`, disposable PG16 и реальным
+subprocess/log/receipt. Ручные PASS/log/receipt запрещены.
+
+Пример безопасного управления:
+
+```text
+powershell -File scripts/devtest_snapshot.ps1 -Commit <full-sha>
+ssh robot-admin "sudo -n /usr/local/libexec/cripta-devtest-launcher stage ..."
+ssh robot-admin "sudo -n /usr/local/libexec/cripta-devtest-launcher run --profile codex002-fix --snapshot <full-sha>"
+ssh robot-admin "sudo -n /usr/local/libexec/cripta-devtest-launcher status --run-id <run-id>"
+```
+
+Фактические пути archive/receipt/subject в командах подставляются только
+из owner-approved fixture manifest; реквизиты подключения не публикуются.
+
+### 60.4 Disposable PostgreSQL 16 и тестовые данные
+
+DEV/TEST использует только собственные PGDATA, private Unix socket, lock,
+disposable database и предусмотренные тестовые роли. TCP запрещён.
+Перед `CREATE/DROP DATABASE` проверяются exact PGDATA, socket, port,
+`listen_addresses=''`, PostgreSQL 16, actor и database identity. После
+успеха, ошибки, timeout и разрыва SSH проверяются `pg_ctl status`, отсутствие
+`postmaster.pid` и stale socket. Production PostgreSQL, roles, grants,
+connection strings и sockets не читаются для подключения и не изменяются.
+
+Fixtures минимальны, обезличены и помечены как fixtures; сохраняются только
+реальные форматы, modes, event sequence и несовместимости. Full production
+dataset и живые credentials запрещены.
+
+### 60.5 Gates и доступность
+
+До merge проверяются snapshot identity, archive/predecessor formats,
+0640/0600 controls, reviewed tooling/import resolution, venv recovery,
+subprocess/cwd, protected subject delivery, C0/C1/C2, directed endpoint
+probes, фактические runner log/receipt, production verifier/consumer в
+изолированном режиме, negative evidence, rollback/recovery и остановка
+тестового PG16. GitHub CI, reviewed server rehearsal, installation и
+production acceptance фиксируются раздельно; Windows результаты не заменяют
+Linux/robot proof. CI workflows в DEV-ENV-001 не ослабляются.
+
+Результат DEV/TEST может подтвердить работоспособность среды и обнаружение
+дефекта, но не закрывает CODEX-002 и не разрешает release/activation/ARM.

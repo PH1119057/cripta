@@ -319,3 +319,34 @@ do not invent a global provider-time holdback threshold.
 использовать reviewed static SentinelX/systemd ARM/DISARM rail вместо повторного
 browser click; это не generic LIVE permission. Exact scope/expiry: TC §4.15.1;
 auth/architecture: ARCH §54.4; actor/release + private→observer startup barrier: DEV §51.4.1; INDEX §86.
+
+## Persistent DEV/TEST rail — OWNER APPROVED 2026-12-17 (DEV-ENV-001)
+
+The robot DEV/TEST environment is a separate pre-push/pre-merge CORE rail;
+CODEX-002 production release remains PAUSED until a separate owner decision.
+Use only existing `cripta` (UID 107/GID 109); do not create users/groups,
+DynamicUser, production grants, SSH/sudoers/ACL changes, or new server/WSL.
+
+Use the root-owned allowlisted launcher and profiles documented in
+`docs/DEVELOPMENT_RELEASE_RULES_RU.md §60`: local Git snapshot delivery,
+exact commit/tree/file hashes, staging, run reconciliation, isolated
+systemd sandbox, disposable PG16 and DEV_TEST receipts. The tested snapshot
+always runs as `cripta`, never as `alex` or root. Do not pass arbitrary
+privileged commands or snapshot-controlled sandbox parameters.
+
+DEV/TEST physical backing is confined to `/data/cripta/devtest-001/`;
+inside the transient sandbox it is exposed only at the canonical target
+`/data/cripta/research/devtest/dev-env-001/` (and disposable `testenvs/`);
+production mirror, runtime, ledger, claim, credentials, Exchange sockets,
+candidate archive, official receipts/logs and directed subjects are not
+mutable inputs. A DEV_TEST receipt is not release evidence. Before every
+heavy run, recheck actor, exact SHA/tree, `/data/cripta` mount/free space,
+locks and running jobs; one heavy writer at a time. After disconnect or
+timeout reconcile by run_id; never repeat an unknown mutation.
+
+The committed helper `scripts/devtest_snapshot.ps1` is the supported local
+packaging route. Do not commit snapshots, venvs, caches, SSH data or
+credentials. Do not weaken required GitHub CI; Windows is orchestration only,
+and skipped Linux tests remain unproven until robot DEV/TEST or CI executes
+them. DEV/TEST success proves only the environment and bounded controls; it
+does not authorize release, activation, ARM, trading or orders.
