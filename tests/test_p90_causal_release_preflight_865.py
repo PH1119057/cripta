@@ -273,6 +273,8 @@ class CandidateGraphTests(unittest.TestCase):
             ROOT / "operations/infrastructure/p90_causal_release_preflight.py"
         ).read_text(encoding="utf-8")
         self.assertIn("C2_FULL_SCHEMA_CI_MIGRATION_OR_SQL_FAILED", preflight)
+        self.assertIn("RUNTIME_CURRENT_IDENTITY_UNREADABLE", preflight)
+        self.assertIn("DEV/TEST deliberately makes the production runtime inaccessible", preflight)
         self.assertIn("from operations.infrastructure.p90_causal_fullschema_865", preflight)
         self.assertLess(
             preflight.index("if not run_c2("),

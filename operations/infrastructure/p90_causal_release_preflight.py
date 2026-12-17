@@ -79,7 +79,15 @@ def main(argv: list[str] | None = None) -> int:
     if (expected / "INSTALLED_COMMIT").read_text().strip() != args.expected_commit:
         return _stop("CANDIDATE_IDENTITY_MISMATCH")
     current = Path("/srv/cripta/runtime/current")
-    if current.is_symlink() and current.resolve() == expected.resolve():
+    try:
+        current_is_candidate = current.is_symlink() and current.resolve() == expected.resolve()
+    except OSError:
+        if not args.staged_candidate:
+            return _stop("RUNTIME_CURRENT_IDENTITY_UNREADABLE")
+        # DEV/TEST deliberately makes the production runtime inaccessible;
+        # inability to inspect it cannot prove candidate installation there.
+        current_is_candidate = False
+    if current_is_candidate:
         return _stop("CANDIDATE_ALREADY_CURRENT")
     runner_root = Path(args.runner_root).resolve() if args.runner_root else expected
     runner_path = runner_root / "operations/infrastructure/p90_causal_release_preflight.py"
