@@ -32,9 +32,7 @@ _FILES = (
     "tests/test_p90_causal_release_preflight_865.py",
     "tests/test_p90_causal_pg16_865.py",
     "tests/test_component_registry_schema.py",
-    "tests/test_component_contract_endpoint_rehearsal_865.py",
     "tests/postgres_trade_lifecycle_bootstrap.sql",
-    "operations/infrastructure/component_contract_endpoint_rehearsal_865.py",
     ".github/workflows/trade-lifecycle-postgres.yml",
 )
 
@@ -186,7 +184,9 @@ def _stop_exact_test_cluster_after_child_timeout() -> str:
 
 
 def _run_candidate(candidate: Path, sha: str, run_id: str, *, rebuild_venv: bool = False,
-                   directed_subject: Path | None = None):
+                   directed_subject: Path | None = None,
+                   reviewed_runner_root: Path | None = None,
+                   reviewed_runner_commit: str | None = None):
     python = candidate / ".venv/bin/python"
     lock = candidate / "operations/runtime/runtime_requirements.lock"
     if not lock.is_file() or lock.is_symlink():
@@ -218,14 +218,25 @@ def _run_candidate(candidate: Path, sha: str, run_id: str, *, rebuild_venv: bool
         k: v for k, v in os.environ.items()
         if not k.startswith("PG") and k not in {"PYTHONPATH", "PYTHONHOME"}
     }
-    env["PYTHONPATH"] = str(candidate) + ":" + str(candidate / "src")
+    roots = [candidate, candidate / "src"]
+    if reviewed_runner_root is not None:
+        roots.extend((reviewed_runner_root, reviewed_runner_root / "src"))
+    env["PYTHONPATH"] = ":".join(str(root) for root in roots)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    runner = (reviewed_runner_root or candidate) / (
+        "operations/infrastructure/p90_causal_release_preflight.py"
+    )
     command = [
         str(python), "-B",
-        str(candidate / "operations/infrastructure/p90_causal_release_preflight.py"),
+        str(runner),
         "--candidate-root", str(candidate), "--expected-commit", sha,
         "--staged-candidate",
     ]
+    if reviewed_runner_root is not None:
+        if reviewed_runner_commit is None or not _SHA.fullmatch(reviewed_runner_commit):
+            raise CandidateBlocked("REVIEWED_RUNNER_COMMIT_INVALID")
+        command.extend(("--runner-root", str(reviewed_runner_root),
+                        "--reviewed-runner-commit", reviewed_runner_commit))
     if directed_subject is not None:
         command.extend(("--directed-subject", str(directed_subject)))
     print("CANDIDATE_C0_C1_C2=RUNNING", flush=True)
@@ -419,6 +430,8 @@ def run(sha: str, reviewed_main: str | None = None, *,
             raise CandidateBlocked("ACTOR_NOT_CRIPTA")
         if not _SHA.fullmatch(sha):
             raise CandidateBlocked("COMMIT_SHA_INVALID")
+        if directed_subject is not None and reviewed_main is None:
+            raise CandidateBlocked("DIRECTED_REHEARSAL_TOOLING_UNPINNED")
         if (runner_commit is None) != (existing_receipt is None) or (
                 runner_commit is not None and reviewed_main is not None):
             raise CandidateBlocked("CANDIDATE_REHEARSAL_MODE")
@@ -474,6 +487,7 @@ def run(sha: str, reviewed_main: str | None = None, *,
             _verify_rehearsed_source_bytes(repo, candidate, sha)
             print("CANDIDATE_ARCHIVE_HASHES=PASS", flush=True)
             subject = Path(directed_subject).resolve() if directed_subject else None
+            reviewed_runner = _REVIEWED_SOURCE if reviewed_main is not None else None
             if subject is not None:
                 info = subject.lstat()
                 subject_root = (_PARENT / "runs").resolve()
@@ -484,7 +498,9 @@ def run(sha: str, reviewed_main: str | None = None, *,
                         or info.st_mode & 0o077):
                     raise CandidateBlocked("DIRECTED_SUBJECT_IDENTITY")
             _run_candidate(candidate, sha, run_id, rebuild_venv=existing_receipt is not None,
-                           directed_subject=subject)
+                           directed_subject=subject,
+                           reviewed_runner_root=reviewed_runner,
+                           reviewed_runner_commit=reviewed_main)
             _require_stopped_test_cluster()
             _verify_rehearsed_source_bytes(repo, candidate, sha)
             if _inventory_digest(repo, sha) != manifest["github_tree_inventory_sha256"]:

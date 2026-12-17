@@ -73,16 +73,17 @@ _ENDPOINTS = {
         "component_registry_health_shadow", "_owner_status_snapshot",
     ),
     "p90.market.publication": (
-        "component_registry_observer_market_shadow", "attest_market_publication",
+        "component_registry_observer_market_shadow", "attest_observer_market_input",
     ),
     "p90.market.execution-quote": (
-        "bybit_workbench.p90_registry_market_input", "read_market_quote",
+        "bybit_workbench.p90_registry_market_input", "read_selected_market_input",
     ),
     "p90.market.postfill-window": (
-        "bybit_workbench.p90_exit_source_identity", "PostfillSourceIdentity",
+        "operations.connectivity.p90l90_real_postfill_source_client",
+        "read_real_postfill_source_window",
     ),
     "p90.market.native-mfe-closed5m": (
-        "bybit_workbench.p90_registry_market_input", "read_native_mfe",
+        "bybit_workbench.universal_exit.p90l90_real_mfe", "P90RealMfeCheckpoint.begin",
     ),
 }
 
@@ -117,7 +118,12 @@ def _contract_id(row: list[Any]) -> str:
 
 def _isolated_behavior_probe(contract_id: str, subject: dict[str, Any],
                              candidate_root: Path) -> dict[str, Any]:
-    """Exercise the two protocol-heavy endpoints over isolated transports."""
+    """Exercise every mapped endpoint over an isolated, read-only input.
+
+    Source loading is deliberately recorded separately from this call.  A
+    successful import is not endpoint evidence: each branch below invokes the
+    reviewed callable or the exact predicate used by that callable.
+    """
     if contract_id == "p90.private.signed-proof":
         endpoint = importlib.import_module("component_registry_private_proof_endpoint")
         source = importlib.import_module("component_registry_private_proof_shadow")
@@ -182,7 +188,201 @@ def _isolated_behavior_probe(contract_id: str, subject: dict[str, Any],
         result = read_directed_checkpoint(DB(), bundle=bundle, directed=directed,
                                           lock=False, gateway=True)
         return {"transport": "IN_MEMORY_READ_ONLY_DB", "checkpoint": list(result)}
-    return {"transport": "CANDIDATE_SOURCE_BINDING", "callable_loaded": True}
+    if contract_id == "p90.entry.disarmed-baseline":
+        from datetime import UTC, datetime
+        from bybit_workbench.component_compatibility_registry import (
+            ComponentRelease, ProvidedContract, ContractVersion,
+        )
+        from bybit_workbench.component_registry_runtime import RuntimeSelection
+        from bybit_workbench.p90_registry_gateway_input import GatewayInputs
+        from bybit_workbench.universal_entry.p90l90_legacy_strategy import MAIN_ID, SUB_ID
+        from dataclasses import asdict
+        from component_registry_writer import contracts_from_rows
+
+        consumer = ComponentRelease(**subject["candidate_release"])
+        _provided, required = contracts_from_rows(
+            tuple(tuple(row) for row in subject["contracts"]),
+        )
+        resolutions = []
+        for requirement in required:
+            row = next(row for row in subject["affected_resolutions"]
+                       if row[2] == requirement.requirement_id)
+            provider = ComponentRelease(
+                requirement.provider_component_id, row[4], "a" * 40,
+                "b" * 64, "c" * 64,
+            )
+            provided = ProvidedContract(
+                provider.component_id, provider.release_id, requirement.contract_id,
+                ContractVersion.parse(str(requirement.versions.minimum)),
+                requirement.schema_behavior_digest,
+            )
+            resolutions.append({
+                "requirement": asdict(requirement), "state": "COMPATIBLE",
+                "reason": "CONTRACT_MATCH", "provider": asdict(provider),
+                "provider_contract": asdict(provided),
+            })
+        receipt = {
+            "schema": 1, "generation_id": "isolated-endpoint",
+            "release": asdict(consumer), "resolutions": resolutions,
+        }
+        selection = RuntimeSelection(
+            consumer, _canonical(receipt), "VERIFIED_DB_SELECTION", True,
+        )
+        reader = SimpleNamespace(assert_current=lambda _selected: None)
+        inputs = GatewayInputs(
+            identity=lambda: consumer, reader=reader, password=lambda _role: "",
+        )
+        inputs._selection = selection
+        providers = [inputs.entry_provider(MAIN_ID), inputs.entry_provider(SUB_ID)]
+
+        class EmptyDB:
+            def execute(self, _sql, _params=()):
+                return SimpleNamespace(fetchall=lambda: [])
+
+        try:
+            inputs.read_baseline(
+                EmptyDB(), strategy_id=MAIN_ID,
+                trading_account_id="ta-isolated", now=datetime.now(UTC),
+            )
+        except Exception as exc:
+            _need(type(exc).__name__ == "R06FinancialPromotionBlocked"
+                  and str(exc) == "R06_FINANCIAL_ACCOUNT_ROUTE_MISSING",
+                  "ENTRY_BASELINE_ENDPOINT")
+        return {"transport": "IN_MEMORY_READ_ONLY_DB",
+                "entry_providers": [provider.component_id for provider in providers],
+                "endpoint_result": "EXPECTED_DISARMED_ROUTE_BLOCK"}
+    if contract_id == "p90.private.account-generation":
+        import component_registry_account_shadow as account_shadow
+
+        account_shadow._point({
+            "account": "ta-2122c81ecff14f3b85b102db605212f7",
+            "connector": "ac-ed73de20410548d6841aeafa5f196f70",
+            "generation": "generation-isolated", "started_at": "2026-12-17T00:00:00+00:00",
+            "completed_at": "2026-12-17T00:00:01+00:00", "modes": [
+                {"symbol": symbol, "ref": "ref-" + symbol,
+                 "observed_at": "2026-12-17T00:00:00+00:00",
+                 "fresh_until": "2026-12-17T00:00:30+00:00",
+                 "mode": "ONE_WAY", "position_idx": 0}
+                for symbol in ("INJUSDT", "LTCUSDT")
+            ],
+        }, "ENTRY_MAIN")
+        return {"transport": "IN_MEMORY_READ_ONLY_VALIDATOR", "endpoint_result": "PASS"}
+    if contract_id == "p90.exit.owner-status":
+        from datetime import UTC, datetime
+        import component_registry_health_shadow as health
+
+        checked = datetime.now(UTC)
+        status = {
+            "service": "p90_r06_exit_owner", "state": "P90_R06_EXIT_OWNER_READY_FLAT",
+            "result": "P90_R06_EXIT_OWNER_READY_FLAT", "release_commit": "a" * 40,
+            "p90_r06_exit_owner": "ENABLED", "generic_consumer": "DISABLED",
+            "error": None, "observed_at": checked.isoformat(),
+        }
+        _need(health._gateway_exit_ready(status, cohort="a" * 40, checked_at=checked),
+              "EXIT_STATUS_ENDPOINT")
+        return {"transport": "IN_MEMORY_READ_ONLY_STATUS", "endpoint_result": "PASS"}
+    if contract_id == "p90.entry.account-health":
+        from datetime import UTC, datetime
+        import component_registry_health_shadow as health
+        from bybit_workbench.component_compatibility_registry import ComponentRelease
+
+        checked = datetime.now(UTC)
+        for component, (_name, account, connector) in health._ENTRY_ROUTES.items():
+            provider = ComponentRelease(component, component.lower() + "-isolated",
+                                        "a" * 40, "b" * 64, "c" * 64)
+            health._entry_health_positive({
+                "trading_account_id": account, "account_connector_id": connector,
+                "release_commit": "a" * 40, "state": "READY",
+                "observed_at": checked.isoformat(),
+            }, provider=provider, checked_at=checked, cohort="a" * 40)
+        return {"transport": "IN_MEMORY_READ_ONLY_STATUS", "endpoint_result": "PASS"}
+    if contract_id == "p90.market.publication":
+        from datetime import UTC, datetime, timedelta
+        from bybit_workbench.component_compatibility_registry import ComponentRelease
+        import component_registry_observer_market_shadow as market_shadow
+
+        checked = datetime.now(UTC)
+        pin = {
+            "publication_id": 1, "source_session_id": "a" * 32,
+            "producer_release_commit": "a" * 40,
+            "as_of_second": checked.isoformat(),
+            "native_watermarks": {
+                symbol: {"frame_number": 1, "frame_index": 0,
+                         "exchange_sequence": 1, "exec_id": "exec-" + symbol}
+                for symbol in market_shadow._SYMBOLS
+            },
+            "closed_refs": {
+                symbol: {interval: (checked - timedelta(seconds=1)).isoformat()
+                         for interval in market_shadow._INTERVALS}
+                for symbol in market_shadow._SYMBOLS
+            },
+            "history_verified": False,
+        }
+        market_shadow._verify_pin(
+            pin, provider=ComponentRelease("MARKET_SOURCE", "market-isolated",
+                                            "a" * 40, "b" * 64, "c" * 64),
+            checked_at=checked,
+        )
+        return {"transport": "IN_MEMORY_READ_ONLY_PUBLICATION", "endpoint_result": "PASS"}
+    if contract_id == "p90.market.execution-quote":
+        from bybit_workbench.component_compatibility_registry import ComponentRelease
+        from bybit_workbench.p90_registry_market_input import verify_source
+
+        provider = ComponentRelease("MARKET_SOURCE", "market-isolated", "a" * 40,
+                                    "b" * 64, "c" * 64)
+        sample = SimpleNamespace(producer_release_commit="a" * 40)
+        _need(verify_source(sample, provider) is sample, "MARKET_QUOTE_ENDPOINT")
+        return {"transport": "IN_MEMORY_READ_ONLY_QUOTE", "endpoint_result": "PASS"}
+    if contract_id == "p90.market.postfill-window":
+        from operations.connectivity.p90l90_real_postfill_source_client import (
+            P90RealPostfillSourceClientUnverified, read_real_postfill_source_window,
+        )
+
+        try:
+            read_real_postfill_source_window(
+                position=SimpleNamespace(strategy_position_id="position-isolated",
+                                         trading_account_id="account-isolated",
+                                         symbol="LTCUSDT"),
+                source_epoch_id="p90-real-epoch-" + "a" * 40,
+                source_commit="a" * 40, timeout_seconds=0.01,
+            )
+        except P90RealPostfillSourceClientUnverified as exc:
+            _need(str(exc) == "P90_REAL_POSTFILL_SOURCE_TRANSPORT_UNAVAILABLE",
+                  "POSTFILL_ENDPOINT")
+        return {"transport": "ISOLATED_UNIX_SOCKET_REFUSAL", "endpoint_result": "PASS"}
+    if contract_id == "p90.market.native-mfe-closed5m":
+        from datetime import UTC, datetime, timedelta
+        from decimal import Decimal
+        from bybit_workbench.exchange_position_identity import exchange_position_key
+        from bybit_workbench.strategy_position import StrategyPosition
+        from bybit_workbench.universal_entry.contracts import TradeDirection
+        from bybit_workbench.universal_entry.p90l90_legacy_strategy import MAIN_ID
+        from bybit_workbench.universal_entry.p90l90_real_contract_v3 import VERSION
+        from bybit_workbench.universal_entry.transport_continuity import TradeCursor
+        from bybit_workbench.universal_exit.p90l90_real_mfe import P90RealMfeCheckpoint
+
+        fill = datetime.now(UTC) - timedelta(seconds=1)
+        account = "account-isolated"
+        position = StrategyPosition(
+            strategy_position_id="position-isolated", account_ref="BYBIT:UNIFIED",
+            exchange_position_key=exchange_position_key(account, "LTCUSDT", 0),
+            position_idx=0, strategy_id=MAIN_ID, strategy_version=VERSION,
+            strategy_config_fingerprint="config", strategy_activation_id="activation",
+            signal_id="signal", strategy_attempt_id="attempt", entry_decision_id="decision",
+            entry_execution_request_id="request", entry_plan_fingerprint="entry",
+            exit_plan_fingerprint="exit", entry_command_id="command", symbol="LTCUSDT",
+            direction=TradeDirection.LONG, actual_avg_fill=Decimal("1"),
+            actual_qty=Decimal("1"), fill_at=fill,
+            initial_protection_confirmed_at=fill, strategy_execution_binding_id="binding",
+            execution_leg="PRIMARY", trading_account_id=account, identity_status="PROVEN",
+        )
+        checkpoint = P90RealMfeCheckpoint.begin(
+            position=position, source_commit="a" * 40,
+            first_cursor=TradeCursor("LTCUSDT", "exec-isolated", 1, fill),
+            first_price=Decimal("1"), verified_fill_to_first_trade_coverage=True,
+        )
+        return {"transport": "IN_MEMORY_READ_ONLY_MFE", "cursor_seq": checkpoint.cursor_seq}
+    raise EndpointRehearsalBlocked("CANDIDATE_ENDPOINT_BEHAVIOR_UNMAPPED:" + contract_id)
 
 
 def _resolution_case(row: list[Any], subject: dict[str, Any], candidate_root: Path):
@@ -219,7 +419,7 @@ def run(subject_path: Path, *, candidate_root: Path) -> dict[str, Any]:
             "isolated_probe": _isolated_behavior_probe(
                 contract_id, subject, candidate_root,
             ),
-            "behavior": "IMPORTED_CANDIDATE_ENDPOINT_SOURCE_BOUND",
+            "behavior": "ACTUAL_ISOLATED_ENDPOINT_PROBE",
         }
         rows.append({
             "subject_sha256": hashlib.sha256(_canonical(["contract", row])).hexdigest(),
@@ -229,7 +429,14 @@ def run(subject_path: Path, *, candidate_root: Path) -> dict[str, Any]:
             "result": "PASS",
         })
     for row in subject["affected_resolutions"]:
-        evidence = {"kind": "resolution", **_resolution_case(row, subject, candidate_root)}
+        resolution = _resolution_case(row, subject, candidate_root)
+        evidence = {
+            "kind": "resolution", **resolution,
+            "isolated_probe": _isolated_behavior_probe(
+                resolution["contract_id"], subject, candidate_root,
+            ),
+            "behavior": "ACTUAL_ISOLATED_ENDPOINT_PROBE",
+        }
         rows.append({
             "subject_sha256": hashlib.sha256(_canonical(["resolution", row])).hexdigest(),
             "test_case": "candidate_endpoint::resolution::" + row[2],

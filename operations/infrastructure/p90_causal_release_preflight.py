@@ -56,6 +56,8 @@ def main(argv: list[str] | None = None) -> int:
     # Explicit offline-only Data-SSD candidate; never used by production installer.
     parser.add_argument("--staged-candidate", action="store_true")
     parser.add_argument("--directed-subject")
+    parser.add_argument("--runner-root")
+    parser.add_argument("--reviewed-runner-commit")
     args = parser.parse_args(argv)
 
     if not _SHA40.fullmatch(args.expected_commit):
@@ -79,8 +81,17 @@ def main(argv: list[str] | None = None) -> int:
     current = Path("/srv/cripta/runtime/current")
     if current.is_symlink() and current.resolve() == expected.resolve():
         return _stop("CANDIDATE_ALREADY_CURRENT")
-    if Path(__file__).resolve() != (expected / "operations/infrastructure/p90_causal_release_preflight.py").resolve():
-        return _stop("RUNNER_IS_NOT_CANDIDATE_SOURCE")
+    runner_root = Path(args.runner_root).resolve() if args.runner_root else expected
+    runner_path = runner_root / "operations/infrastructure/p90_causal_release_preflight.py"
+    if Path(__file__).resolve() != runner_path.resolve():
+        return _stop("RUNNER_SOURCE_IDENTITY")
+    if args.runner_root:
+        if not _SHA40.fullmatch(args.reviewed_runner_commit or ""):
+            return _stop("REVIEWED_RUNNER_COMMIT_INVALID")
+        if runner_root == expected or not runner_root.is_dir():
+            return _stop("REVIEWED_RUNNER_ROOT_SCOPE")
+        print("P90_REVIEWED_REHEARSAL_TOOLING=PASS commit="
+              + args.reviewed_runner_commit, flush=True)
 
     test_path = expected / "tests" / _TEST_MODULE
     if not test_path.is_file() or test_path.is_symlink():

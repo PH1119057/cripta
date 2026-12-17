@@ -993,8 +993,12 @@ def test_directed_candidate_requires_exact_isolated_endpoint_test_evidence(tmp_p
                 for kind, rows in (("contract", subject["contracts"]),
                                    ("resolution", subject["affected_resolutions"]))
                 for row in rows]
-    # Synthetic protocol fixture, not an actual candidate endpoint receipt.
-    evidence = {"fixture": "isolated"}
+    evidence = {
+        "fixture": "isolated", "behavior": "ACTUAL_ISOLATED_ENDPOINT_PROBE",
+        "isolated_probe": {"endpoint_result": "PASS"},
+        "endpoint": {"module": "fixture", "symbol": "probe",
+                      "source": "fixture.py", "source_sha256": "0" * 64},
+    }
     proof = {
         "subject": subject, "evidence_kind": "ISOLATED_ENDPOINT_TEST",
         "runtime_behavior_verified": False,
