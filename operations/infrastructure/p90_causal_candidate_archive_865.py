@@ -25,6 +25,11 @@ _REPO = Path("/data/cripta/research/worktrees/p90_causal_c2_865_20261119")
 _REVIEWED_SOURCE = Path("/srv/cripta/source_checkout")
 _PARENT = Path("/data/cripta/research/testenvs/p90_causal_candidate_865")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
+_DIGEST = re.compile(r"^[0-9a-f]{64}$")
+_RUN_ID = re.compile(r"^[0-9]{8}T[0-9]{6}Z_[a-f0-9]{10}$")
+_ARCHIVE_MODE = "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL"
+_RECONSTRUCTED_MODE = "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL"
+_FRESH_MODE = "OFFLINE_EXACT_EXISTING_ARCHIVE_FRESH_REHEARSAL"
 _FILES = (
     "src", "operations", "config",
     "research/server/backup", "research/server/connectivity",
@@ -39,6 +44,34 @@ _FILES = (
 
 class CandidateBlocked(RuntimeError):
     pass
+
+
+def _unique_json_pairs(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate JSON key")
+        value[key] = item
+    return value
+
+
+def candidate_runner_pythonpath(candidate: Path,
+                                reviewed_runner_root: Path | None = None) -> tuple[Path, ...]:
+    """Return the one import-root ordering used by runner and regression tests.
+
+    Candidate implementation bytes are first.  The reviewed infrastructure
+    directory is next so a historical candidate cannot shadow the reviewed
+    rehearsal module, while candidate flat infrastructure modules remain
+    importable exactly as they are in the production subprocess.
+    """
+    roots = [candidate, candidate / "src", candidate / "operations" / "infrastructure"]
+    if reviewed_runner_root is not None:
+        roots.extend((
+            reviewed_runner_root / "operations" / "infrastructure",
+            reviewed_runner_root / "src",
+            reviewed_runner_root,
+        ))
+    return tuple(roots)
 
 
 def _checked(command: list[str], *, timeout: int = 120, env=None):
@@ -218,10 +251,9 @@ def _run_candidate(candidate: Path, sha: str, run_id: str, *, rebuild_venv: bool
         k: v for k, v in os.environ.items()
         if not k.startswith("PG") and k not in {"PYTHONPATH", "PYTHONHOME"}
     }
-    roots = [candidate, candidate / "src"]
-    if reviewed_runner_root is not None:
-        roots.extend((reviewed_runner_root, reviewed_runner_root / "src"))
-    env["PYTHONPATH"] = ":".join(str(root) for root in roots)
+    env["PYTHONPATH"] = os.pathsep.join(
+        str(root) for root in candidate_runner_pythonpath(candidate, reviewed_runner_root)
+    )
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     runner = (reviewed_runner_root or candidate) / (
         "operations/infrastructure/p90_causal_release_preflight.py"
@@ -337,9 +369,104 @@ def _require_stopped_test_cluster() -> None:
         raise CandidateBlocked("CANDIDATE_TEST_CLUSTER_NOT_STOPPED")
 
 
+def _verify_predecessor_receipt(path: Path, candidate: Path, sha: str,
+                                receipt_sha256: str) -> None:
+    """Validate one known predecessor schema without treating it as new proof."""
+    info = path.lstat()
+    if (path.resolve() != path or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid() or info.st_nlink != 1
+            or info.st_mode & 0o077 or info.st_size > 65536):
+        raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_IDENTITY")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != receipt_sha256:
+        raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_HASH")
+    try:
+        doc = json.loads(raw, object_pairs_hook=_unique_json_pairs)
+    except (TypeError, ValueError, UnicodeError):
+        raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_JSON") from None
+    common = {
+        "id", "expected_commit", "started_utc", "finished_utc", "state", "mode",
+        "prod_symlink_changed", "prod_services_changed", "prod_db_changed",
+        "exchange_mutation", "candidate_root", "preflight_log",
+    }
+    evidence = {
+        "test_cluster_stopped", "reviewed_main", "github_tree_inventory_sha256",
+        "preflight_log_sha256",
+    }
+    fields = set(doc)
+    if fields == common:
+        extended = False
+    elif fields == common | evidence:
+        extended = True
+    else:
+        raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_SCHEMA")
+    if (not isinstance(doc["id"], str) or not _RUN_ID.fullmatch(doc["id"])
+            or doc["id"] != path.stem
+            or doc["expected_commit"] != sha
+            or doc["candidate_root"] != str(candidate)
+            or doc["state"] != "PASS"
+            or doc["mode"] not in (_ARCHIVE_MODE, _RECONSTRUCTED_MODE)
+            or any(doc[key] is not False for key in (
+                "prod_symlink_changed", "prod_services_changed", "prod_db_changed",
+                "exchange_mutation",
+            ))
+            or not isinstance(doc["started_utc"], str)
+            or not isinstance(doc["finished_utc"], str)):
+        raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_STATE")
+    try:
+        started = datetime.fromisoformat(doc["started_utc"])
+        finished = datetime.fromisoformat(doc["finished_utc"])
+    except ValueError:
+        raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_TIME") from None
+    if (started.tzinfo is None or started.utcoffset() is None
+            or finished.tzinfo is None or finished.utcoffset() is None
+            or finished < started):
+        raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_TIME")
+    if doc["mode"] == _RECONSTRUCTED_MODE and not extended:
+        raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_SCHEMA")
+    if extended:
+        if (doc["test_cluster_stopped"] is not True
+                or not isinstance(doc["reviewed_main"], str)
+                or not _SHA.fullmatch(doc["reviewed_main"])
+                or not _DIGEST.fullmatch(doc["github_tree_inventory_sha256"])
+                or not _DIGEST.fullmatch(doc["preflight_log_sha256"])):
+            raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_PROVENANCE")
+    if not isinstance(doc["preflight_log"], str):
+        raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_LOG_PATH")
+    log_path = Path(doc["preflight_log"])
+    if log_path != path.with_suffix(".preflight.log"):
+        raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_LOG_PATH")
+    log_info = log_path.lstat()
+    if (log_path.resolve() != log_path or not stat.S_ISREG(log_info.st_mode)
+            or log_info.st_uid != os.geteuid() or log_info.st_nlink != 1
+            or log_info.st_mode & 0o077 or log_info.st_size > 4 * 1024 * 1024):
+        raise CandidateBlocked("CANDIDATE_PRIOR_LOG_IDENTITY")
+    log = log_path.read_bytes()
+    if extended and hashlib.sha256(log).hexdigest() != doc["preflight_log_sha256"]:
+        raise CandidateBlocked("CANDIDATE_PRIOR_LOG_HASH")
+    tokens = frozenset(token for line in log.splitlines() for token in line.split())
+    if b"P90_CANDIDATE_PREFLIGHT=PASS_OFFLINE_ARCHIVE_C0_C1_C2_SQL" not in tokens:
+        raise CandidateBlocked("CANDIDATE_PRIOR_LOG_EVIDENCE")
+    if doc["mode"] == _RECONSTRUCTED_MODE:
+        reviewed_tokens = [
+            line for line in log.splitlines()
+            if line.startswith(b"P90_REVIEWED_REHEARSAL_TOOLING=PASS commit=")
+        ]
+        if reviewed_tokens != [
+                b"P90_REVIEWED_REHEARSAL_TOOLING=PASS commit="
+                + doc["reviewed_main"].encode("ascii")
+        ]:
+            raise CandidateBlocked("CANDIDATE_PRIOR_REVIEWED_TOOLING_EVIDENCE")
+    if any(token.startswith((b"C0_CANDIDATE_GRAPH=FAIL", b"C1_CAUSAL_SIMULATED=FAIL",
+                            b"C2_PG16_SOURCE_LOCK_ROLE=FAIL",
+                            b"C2_FULL_SCHEMA_CI_67=FAIL",
+                            b"P90_CANDIDATE_PREFLIGHT=FAIL")) for token in tokens):
+        raise CandidateBlocked("CANDIDATE_PRIOR_LOG_FAILURE")
+
+
 def _legacy_receipt(candidate: Path, sha: str, receipt_sha256: str) -> Path:
     """Select one exact old PASS for a NEW full rehearsal, never attest old log."""
-    if re.fullmatch(r"[0-9a-f]{64}", receipt_sha256) is None:
+    if not _DIGEST.fullmatch(receipt_sha256):
         raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_IDENTITY")
     _path_owned(candidate)
     runs = _PARENT / "runs"
@@ -353,19 +480,7 @@ def _legacy_receipt(candidate: Path, sha: str, receipt_sha256: str) -> Path:
         raw = path.read_bytes()
         if hashlib.sha256(raw).hexdigest() != receipt_sha256:
             continue
-        doc = json.loads(raw)
-        expected = {"id", "expected_commit", "started_utc", "finished_utc", "state",
-                    "mode", "prod_symlink_changed", "prod_services_changed",
-                    "prod_db_changed", "exchange_mutation", "candidate_root", "preflight_log"}
-        if (set(doc) != expected or doc["state"] != "PASS"
-                or doc["expected_commit"] != sha or doc["candidate_root"] != str(candidate)
-                or doc["mode"] != "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL"
-                or doc["id"] != path.stem or doc["preflight_log"] != str(path.with_suffix(
-                    ".preflight.log"))
-                or any(doc[k] is not False for k in (
-                    "prod_symlink_changed", "prod_services_changed",
-                    "prod_db_changed", "exchange_mutation"))):
-            raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_STATE")
+        _verify_predecessor_receipt(path, candidate, sha, receipt_sha256)
         matches.append(path)
     if len(matches) != 1:
         raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_MISSING_OR_AMBIGUOUS")
@@ -420,7 +535,7 @@ def run(sha: str, reviewed_main: str | None = None, *,
     manifest = {
         "id": run_id, "expected_commit": sha,
         "started_utc": started.isoformat(), "state": "UNKNOWN",
-        "mode": "OFFLINE_GIT_ARCHIVE_VERIFIED_RUNTIME_REHEARSAL",
+        "mode": _ARCHIVE_MODE,
         "prod_symlink_changed": False, "prod_services_changed": False,
         "prod_db_changed": False, "exchange_mutation": False,
     }
@@ -453,13 +568,15 @@ def run(sha: str, reviewed_main: str | None = None, *,
             _checked(["git", "-C", str(repo), "merge-base", "--is-ancestor",
                       sha, reviewed_main], timeout=20)
             manifest["reviewed_main"] = reviewed_main
-            manifest["mode"] = "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL"
+            manifest["mode"] = (
+                _FRESH_MODE if existing_receipt is not None else _RECONSTRUCTED_MODE
+            )
         if runner_commit is not None:
             _checked(["git", "-C", str(repo), "merge-base", "--is-ancestor",
                       sha, runner_commit], timeout=20)
             manifest["runner_commit"] = runner_commit
             manifest["prior_receipt_sha256"] = existing_receipt
-            manifest["mode"] = "OFFLINE_EXACT_EXISTING_ARCHIVE_FRESH_REHEARSAL"
+            manifest["mode"] = _FRESH_MODE
         elif existing_receipt is not None:
             manifest["prior_receipt_sha256"] = existing_receipt
         manifest["github_tree_inventory_sha256"] = _inventory_digest(repo, sha)
