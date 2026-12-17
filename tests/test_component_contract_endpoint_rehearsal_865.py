@@ -31,6 +31,7 @@ from bybit_workbench.component_compatibility_registry import (  # noqa: E402
 
 if hasattr(os, "geteuid"):
     import component_registry_backfill as backfill  # noqa: E402
+    import p90_causal_candidate_archive_865 as archive  # noqa: E402
 
 
 def _subject():
@@ -120,11 +121,9 @@ def _run_historical_reviewed_runner(subject_path: Path, candidate_root: Path,
         "sort_keys=True, separators=(',', ':')))"
     )
     env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join((
-        str(candidate_root), str(candidate_root / "src"),
-        str(candidate_root / "operations" / "infrastructure"),
-        str(ROOT / "operations" / "infrastructure"), str(ROOT / "src"), str(ROOT),
-    ))
+    env["PYTHONPATH"] = os.pathsep.join(
+        str(root) for root in archive.candidate_runner_pythonpath(candidate_root, ROOT)
+    )
     result = subprocess.run(
         [sys.executable, "-c", code, str(subject_path), str(candidate_root)],
         cwd=ROOT, env=env, capture_output=True, text=True, check=False, timeout=120,
@@ -163,6 +162,21 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
             self.assertTrue(Path(source).resolve().is_relative_to(ROOT.resolve()), contract_id)
 
     @unittest.skipUnless(hasattr(os, "geteuid"), "Linux candidate runner only")
+    def test_foreign_private_proof_source_is_rejected_by_actual_source_binding(self):
+        subject = _subject()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "subject.json"
+            path.write_bytes(json.dumps(
+                subject, sort_keys=True, separators=(",", ":"),
+            ).encode("ascii"))
+            path.chmod(0o600)
+            with self.assertRaisesRegex(
+                    rehearsal.EndpointRehearsalBlocked,
+                    r"CANDIDATE_ENDPOINT_ENDPOINT_SOURCE_FOREIGN:p90\.private\.signed-proof"):
+                rehearsal._endpoint_source(root / "not-the-candidate", "p90.private.signed-proof")
+
+    @unittest.skipUnless(hasattr(os, "geteuid"), "Linux candidate runner only")
     def test_runs_every_contract_and_resolution_against_candidate_sources(self):
         subject = _subject()
         with tempfile.TemporaryDirectory() as directory:
@@ -180,7 +194,7 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
                             for case in proof["cases"]))
 
     @unittest.skipUnless(hasattr(os, "geteuid"), "Linux candidate runner only")
-    def test_full_chain_uses_protected_subject_actual_runner_and_production_verifier(self):
+    def test_verifier_consumer_contract_rejects_invalid_endpoint_evidence(self):
         selected, artifact, subject = _protected_inputs()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -289,6 +303,51 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
             foreign = {**proof, "subject": {**subject, "request_sha256": "0" * 64}}
             verify_variant(foreign)
 
+    @unittest.skipUnless(
+        hasattr(os, "geteuid") and os.geteuid() == 107
+        and os.environ.get("CODEX_002_SERVER_INTEGRATION") == "1",
+        "owner-approved robot server integration only",
+    )
+    def test_robot_runner_generates_real_log_and_receipt_for_protected_subject(self):
+        """Server-stage proof: no fixture log/receipt is accepted here."""
+        reviewed_main = os.environ["CODEX_002_REVIEWED_MAIN"]
+        existing_receipt = os.environ["CODEX_002_EXISTING_RECEIPT_SHA256"]
+        subject_path = Path(os.environ["CODEX_002_DIRECTED_SUBJECT"])
+        candidate_sha = _HISTORICAL_SHA
+        before = {
+            path.name for path in archive._PARENT.joinpath("runs").glob("*.json")
+        }
+        status = archive.run(
+            candidate_sha, reviewed_main=reviewed_main,
+            existing_receipt=existing_receipt,
+            directed_subject=str(subject_path),
+        )
+        self.assertEqual(status, 0)
+        after = sorted(
+            path for path in archive._PARENT.joinpath("runs").glob("*.json")
+            if path.name not in before
+        )
+        self.assertEqual(len(after), 1)
+        receipt_path = after[0]
+        receipt_raw = receipt_path.read_bytes()
+        receipt = json.loads(receipt_raw)
+        log_path = Path(receipt["preflight_log"])
+        log_raw = log_path.read_bytes()
+        reference = {
+            "run_id": receipt["id"],
+            "receipt_sha256": backfill.digest(receipt_raw),
+            "log_sha256": backfill.digest(log_raw),
+        }
+        subject = json.loads(subject_path.read_bytes())
+        backfill.verify_candidate_contract_rehearsal(
+            subject, reference, receipt_raw, log_raw, receipt_path=receipt_path,
+        )
+        self.assertEqual(
+            len([line for line in log_raw.splitlines()
+                 if line.startswith(b"P90_DIRECTED_CONTRACT_ATTESTATION=")]),
+            1,
+        )
+
     def test_historical_archive_keeps_candidate_tree_separate_from_reviewed_runner(self):
         commit = "9a4ab718ef4e94ca3df5cb3554744085d88c2122"
         available = subprocess.run(
@@ -334,8 +393,6 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(os, "geteuid"), "Linux candidate runner only")
     def test_existing_archive_accepts_current_reviewed_runner_and_subject(self):
-        import p90_causal_candidate_archive_865 as archive
-
         candidate_sha = "9a4ab718ef4e94ca3df5cb3554744085d88c2122"
         reviewed_main = "d" * 40
         observed = {}
@@ -394,6 +451,66 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
         self.assertEqual(observed["reviewed_runner_root"], reviewed_root)
         self.assertEqual(observed["reviewed_runner_commit"], reviewed_main)
         self.assertTrue(observed["rebuild_venv"])
+
+    @unittest.skipUnless(hasattr(os, "geteuid"), "Linux candidate runner only")
+    def test_predecessor_accepts_actual_reconstructed_schema_and_rejects_unknowns(self):
+        candidate_sha = _HISTORICAL_SHA
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            candidate = root / candidate_sha
+            candidate.mkdir()
+            candidate.chmod(0o700)
+            runs = root / "runs"
+            runs.mkdir()
+            runs.chmod(0o700)
+            run_id = "20261217T061915Z_4a057d7e33"
+            receipt_path = runs / (run_id + ".json")
+            log_path = runs / (run_id + ".preflight.log")
+            log = b"C0_CANDIDATE_GRAPH=PASS\nC1_CAUSAL_SIMULATED=PASS\n" \
+                  b"C2_PG16_SOURCE_LOCK_ROLE=PASS\n" \
+                  b"C2_REAL_AF_UNIX_SYNTHETIC_PRIVATE_IPC=PASS\n" \
+                  b"C2_FULL_SCHEMA_CI_67=PASS\n" \
+                  b"P90_REVIEWED_REHEARSAL_TOOLING=PASS commit=" + b"c" * 40 + b"\n" \
+                  b"P90_CANDIDATE_PREFLIGHT=PASS_OFFLINE_ARCHIVE_C0_C1_C2_SQL\n"
+            log_path.write_bytes(log)
+            log_path.chmod(0o600)
+            receipt = {
+                "candidate_root": str(candidate), "exchange_mutation": False,
+                "expected_commit": candidate_sha, "finished_utc":
+                "2026-12-17T06:20:33.423827+00:00",
+                "github_tree_inventory_sha256": "d" * 64, "id": run_id,
+                "mode": archive._RECONSTRUCTED_MODE, "preflight_log": str(log_path),
+                "preflight_log_sha256": archive.hashlib.sha256(log).hexdigest(),
+                "prod_db_changed": False, "prod_services_changed": False,
+                "prod_symlink_changed": False, "reviewed_main": "c" * 40,
+                "started_utc": "2026-12-17T06:19:15.867717+00:00",
+                "state": "PASS", "test_cluster_stopped": True,
+            }
+            receipt_path.write_bytes(json.dumps(
+                receipt, sort_keys=True, indent=2,
+            ).encode("ascii") + b"\n")
+            receipt_path.chmod(0o600)
+            receipt_sha = archive.hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+            with patch.object(archive, "_PARENT", root):
+                self.assertEqual(
+                    archive._legacy_receipt(candidate, candidate_sha, receipt_sha),
+                    receipt_path,
+                )
+                for mutation in (
+                    {"unknown": True},
+                    {"mode": archive._FRESH_MODE},
+                    {"reviewed_main": "bad"},
+                ):
+                    changed = dict(receipt)
+                    changed.update(mutation)
+                    receipt_path.write_bytes(json.dumps(
+                        changed, sort_keys=True, indent=2,
+                    ).encode("ascii") + b"\n")
+                    with self.assertRaises(archive.CandidateBlocked):
+                        archive._legacy_receipt(
+                            candidate, candidate_sha,
+                            archive.hashlib.sha256(receipt_path.read_bytes()).hexdigest(),
+                        )
 
     @unittest.skipUnless(hasattr(os, "geteuid"), "Linux candidate runner only")
     def test_subject_is_canonical_and_private(self):

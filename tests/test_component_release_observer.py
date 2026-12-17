@@ -1115,3 +1115,13 @@ def test_fresh_existing_rehearsal_anchor_requires_runner_ancestry():
     with pytest.raises(RuntimeError, match="OBSERVER_SUCCESSOR_REHEARSAL_PRIOR"):
         observer._rehearsal_reviewed_anchor({**receipt, "prior_receipt_sha256": "bad"},
                                             "a"*40, "c"*40, lambda *args: None)
+
+
+def test_fresh_existing_rehearsal_accepts_reviewed_main_ancestry():
+    receipt = {"mode": "OFFLINE_EXACT_EXISTING_ARCHIVE_FRESH_REHEARSAL",
+               "reviewed_main": "b"*40, "prior_receipt_sha256": "d"*64}
+    calls = []
+    observer._rehearsal_reviewed_anchor(receipt, "a"*40, "c"*40,
+                                        lambda *args: calls.append(args))
+    assert calls == [("merge-base", "--is-ancestor", "b"*40, "c"*40),
+                     ("merge-base", "--is-ancestor", "a"*40, "b"*40)]
