@@ -97,14 +97,8 @@ def main(argv: list[str] | None = None) -> int:
     if not test_path.is_file() or test_path.is_symlink():
         return _stop("CANDIDATE_CAUSAL_TEST_MISSING")
     sys.dont_write_bytecode = True
-    # Use the same candidate/reviewed ordering as the archive runner.  The
-    # historical candidate has no reviewed rehearsal module, while its flat
-    # infrastructure modules must remain importable before reviewed copies.
-    from p90_causal_candidate_archive_865 import candidate_runner_pythonpath
-
-    sys.path[:0] = [str(root) for root in candidate_runner_pythonpath(
-        expected, runner_root if args.runner_root else None,
-    )]
+    # Read only from exact new candidate; never import runtime/current.
+    sys.path[:0] = [str(expected), str(expected / "src")]
     print("P90_CANDIDATE_SHA=" + args.expected_commit, flush=True)
     print("C0_CANDIDATE_GRAPH=RUNNING C1_CAUSAL_SIMULATED=RUNNING", flush=True)
     suite = unittest.defaultTestLoader.discover(

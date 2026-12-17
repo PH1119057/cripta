@@ -950,8 +950,8 @@ def _rehearsal_reviewed_anchor(
         _need("reviewed_main" not in receipt, "OBSERVER_SUCCESSOR_REHEARSAL_MAIN")
         reviewed = payload
     elif mode == "OFFLINE_EXACT_EXISTING_ARCHIVE_FRESH_REHEARSAL":
-        reviewed = receipt.get("reviewed_main") or receipt.get("runner_commit")
-        _need(("reviewed_main" in receipt) ^ ("runner_commit" in receipt)
+        reviewed = receipt.get("runner_commit")
+        _need("reviewed_main" not in receipt
               and isinstance(receipt.get("prior_receipt_sha256"), str)
               and re.fullmatch(r"[a-f0-9]{64}", receipt["prior_receipt_sha256"]) is not None,
               "OBSERVER_SUCCESSOR_REHEARSAL_PRIOR")
@@ -1029,10 +1029,6 @@ def _successor_rehearsal(plan: dict[str, Any], main: str,
                   )), "OBSERVER_SUCCESSOR_REHEARSAL_PRIOR")
             legacy.add(_hash(raw))
             continue
-        prior_rehearsal = (
-            receipt.get("mode")
-            == "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL"
-        )
         if receipt.get("mode") == "OFFLINE_EXACT_EXISTING_ARCHIVE_FRESH_REHEARSAL":
             prior = receipt.get("prior_receipt_sha256")
             _need(isinstance(prior, str) and prior in legacy,
@@ -1056,12 +1052,9 @@ def _successor_rehearsal(plan: dict[str, Any], main: str,
         _need(_hash(data) == receipt.get("preflight_log_sha256") and all(t in data for t in (
             b"C0_CANDIDATE_GRAPH=PASS", b"C1_CAUSAL_SIMULATED=PASS",
             b"C2_PG16_SOURCE_LOCK_ROLE=PASS", b"C2_REAL_AF_UNIX_SYNTHETIC_PRIVATE_IPC=PASS",
-            b"C2_FULL_SCHEMA_CI_67=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
+            b"C2_FULL_SCHEMA_CI_66=PASS", b"C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED",
         )), "OBSERVER_SUCCESSOR_REHEARSAL_LEVELS")
-        if prior_rehearsal:
-            legacy.add(_hash(raw))
-        else:
-            matches.append(_hash(raw))
+        matches.append(_hash(raw))
     _need(len(matches) == 1 and legacy == referenced,
           "OBSERVER_SUCCESSOR_REHEARSAL_MISSING_OR_AMBIGUOUS")
     return matches[0]
