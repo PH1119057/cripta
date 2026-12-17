@@ -29,10 +29,18 @@ if ($resolvedBase -notmatch '^[0-9a-f]{40}$' -or $mergeBase -notmatch '^[0-9a-f]
     throw "Git base identity verification failed"
 }
 
-$paths = @(
+$requestedPaths = @(
     "AGENTS.md", ".python-version", "pyproject.toml", "uv.lock",
     "operations", "scripts/devtest_snapshot.ps1", "src", "tests", "config", "research/server"
 )
+$paths = @()
+foreach ($candidatePath in $requestedPaths) {
+    $present = @(& git ls-tree -r --name-only $resolvedCommit -- $candidatePath)
+    if ($present.Count -gt 0) {
+        $paths += $candidatePath
+    }
+}
+$paths = @($paths)
 $null = New-Item -ItemType Directory -Force -Path $OutputDirectory
 $temp = Join-Path ([System.IO.Path]::GetTempPath()) ("cripta-devtest-" + [guid]::NewGuid().ToString("N"))
 $null = New-Item -ItemType Directory -Path $temp

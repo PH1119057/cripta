@@ -308,15 +308,15 @@ def _actor_command(command: list[str]) -> list[str]:
     return [str(RUNUSER), "-u", "cripta", "--", *command]
 
 
-def _actor_interpreter() -> Path:
+def _trusted_system_python() -> Path:
     python = Path(sys.executable).resolve()
     try:
         info = python.stat()
     except OSError as exc:
-        raise RunnerBlocked("ACTOR_INTERPRETER_UNAVAILABLE") from exc
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid not in {0, ACTOR}
+        raise RunnerBlocked("SYSTEM_PYTHON_UNAVAILABLE") from exc
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
             or stat.S_IMODE(info.st_mode) & 0o022):
-        raise RunnerBlocked("ACTOR_INTERPRETER_IDENTITY_INVALID")
+        raise RunnerBlocked("SYSTEM_PYTHON_IDENTITY_INVALID")
     return python
 
 
@@ -522,9 +522,17 @@ def stage(archive_arg: str, manifest_arg: str) -> str:
     destination = STAGING / manifest["source_commit"]
     if destination.exists():
         existing = _read_json(destination / "snapshot.json")
-        if existing.get("package_sha256") != manifest["package_sha256"]:
-            raise RunnerBlocked("SNAPSHOT_COMMIT_ALREADY_STAGED_DIFFERENT_BYTES")
-        return str(destination)
+        if (existing.get("package_sha256") == manifest["package_sha256"]
+                and isinstance(existing.get("changed_files"), list)):
+            return str(destination)
+        destination = STAGING / (
+            manifest["source_commit"] + ".compat-" + manifest["package_sha256"]
+        )
+        if destination.exists():
+            existing = _read_json(destination / "snapshot.json")
+            if existing.get("package_sha256") != manifest["package_sha256"]:
+                raise RunnerBlocked("SNAPSHOT_COMPAT_ALREADY_STAGED_DIFFERENT_BYTES")
+            return str(destination)
     temporary = STAGING / (manifest["source_commit"] + ".tmp-" + uuid4().hex[:10])
     try:
         _extract_safe(archive, manifest, temporary)
@@ -533,6 +541,35 @@ def stage(archive_arg: str, manifest_arg: str) -> str:
         if temporary.exists():
             _remove_tree(temporary, STAGING)
     return str(destination)
+
+
+def _staged_snapshot(snapshot: str) -> Path:
+    if not SHA40.fullmatch(snapshot):
+        raise RunnerBlocked("SNAPSHOT_COMMIT_INVALID")
+    primary = STAGING / snapshot
+    candidates = []
+    if primary.is_dir() and not primary.is_symlink():
+        candidates.append(primary)
+    prefix = snapshot + ".compat-"
+    for path in STAGING.iterdir():
+        if path.name.startswith(prefix) and path.is_dir() and not path.is_symlink():
+            candidates.append(path)
+    valid = []
+    for path in candidates:
+        metadata = _read_json(path / "snapshot.json")
+        try:
+            _validate_manifest(metadata)
+        except RunnerBlocked:
+            continue
+        if metadata.get("source_commit") == snapshot:
+            valid.append(path)
+    if primary in valid:
+        return primary
+    if len(valid) == 1:
+        return valid[0]
+    if not valid:
+        raise RunnerBlocked("STAGED_SNAPSHOT_COMPATIBILITY_MISSING")
+    raise RunnerBlocked("STAGED_SNAPSHOT_AMBIGUOUS")
 
 
 def _copy_tree_without_venv(source: Path, destination: Path) -> None:
@@ -618,10 +655,10 @@ def _candidate_python() -> Path:
 def boundary_check() -> dict[str, object]:
     """Prove the privileged boundary without launching a test profile."""
     _root_only()
-    actor_interpreter = _actor_interpreter()
+    system_python = _trusted_system_python()
     actor_probe = subprocess.run(
         _actor_command([
-            str(actor_interpreter), "-c",
+            str(system_python), "-c",
             "import os; print(f'{os.geteuid()}:{os.getegid()}')",
         ]), capture_output=True, text=True, check=False, timeout=30,
     )
@@ -645,7 +682,7 @@ def boundary_check() -> dict[str, object]:
             raise RunnerBlocked("TOOLING_VENV_IDENTITY_INVALID")
         tooling_identity = {"uid": tooling_info.st_uid, "gid": tooling_info.st_gid}
     return {
-        "actor_interpreter": str(actor_interpreter),
+        "trusted_system_python": str(system_python),
         "runuser": str(RUNUSER),
         "actor_probe": actor_probe.stdout.strip(),
         "candidate_python": str(candidate),
@@ -656,6 +693,28 @@ def boundary_check() -> dict[str, object]:
         "tooling_identity": tooling_identity,
         "root_execution_of_user_code": False,
     }
+
+
+def _snapshot_manifest_sha_proven(manifest: dict) -> bool:
+    tooling = manifest.get("tooling")
+    source_commit = manifest.get("source_commit")
+    expected = tooling.get("snapshot_manifest_sha256") if isinstance(tooling, dict) else None
+    if not isinstance(source_commit, str) or not isinstance(expected, str):
+        return False
+    try:
+        staged = _staged_snapshot(source_commit)
+        return (SHA64.fullmatch(expected) is not None
+                and _sha256(staged / "snapshot.json") == expected)
+    except (OSError, RunnerBlocked):
+        return False
+
+
+def _shared_tooling_identity(manifest: dict) -> dict | None:
+    tooling = manifest.get("tooling")
+    if not isinstance(tooling, dict):
+        return None
+    return {key: value for key, value in tooling.items()
+            if key != "snapshot_manifest_sha256"}
 
 
 def _prior_gate_proven(manifest: dict) -> bool:
@@ -685,6 +744,10 @@ def _prior_gate_proven(manifest: dict) -> bool:
         or prior_manifest.get("source_commit") == manifest.get("source_commit")
     ):
         return False
+    if (not _snapshot_manifest_sha_proven(prior_manifest)
+            or not _snapshot_manifest_sha_proven(manifest)
+            or _shared_tooling_identity(prior_manifest) != _shared_tooling_identity(manifest)):
+        return False
     if (prior_manifest.get("profile") != "codex002-baseline"
             or prior_manifest.get("state") != "CONTROL_PASS"
             or prior_manifest.get("reviewed_main") != manifest.get("reviewed_main")
@@ -697,7 +760,7 @@ def _prior_gate_proven(manifest: dict) -> bool:
             or receipt.get("actual_failure") != "CANDIDATE_PRIOR_RECEIPT_IDENTITY"
             or receipt.get("control_plan") != prior_plan):
         return False
-    for key in ("candidate_commit", "reviewed_main", "prior_receipt_sha256", "fixture", "tooling"):
+    for key in ("candidate_commit", "reviewed_main", "prior_receipt_sha256", "fixture"):
         if key == "candidate_commit":
             if receipt.get(key) != HISTORICAL:
                 return False
@@ -876,7 +939,7 @@ def _prepare_tooling(payload: Path) -> dict:
     try:
         result = subprocess.run(
             _actor_command([
-                str(_actor_interpreter()), "-m", "venv", "--copies", str(temporary),
+                str(_trusted_system_python()), "-m", "venv", "--copies", str(temporary),
             ]),
             capture_output=True, text=True, check=False, timeout=120,
         )
@@ -1020,7 +1083,7 @@ def launch(
         _target_paths(target)
     elif target is not None:
         raise RunnerBlocked("TARGET_NOT_ALLOWED_FOR_PROFILE")
-    staged = STAGING / snapshot
+    staged = _staged_snapshot(snapshot)
     metadata = _read_json(staged / "snapshot.json")
     if metadata.get("source_commit") != snapshot:
         raise RunnerBlocked("STAGED_SNAPSHOT_IDENTITY")

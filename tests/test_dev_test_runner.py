@@ -181,6 +181,19 @@ def test_prior_gate_is_bound_to_current_run_evidence(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     monkeypatch.setattr(runner, "RUNS", tmp_path)
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    for source in ("a" * 40, "c" * 40):
+        staged = staging / source
+        staged.mkdir()
+        snapshot = {
+            "schema": 1, "source_commit": source, "source_tree": "b" * 40,
+            "package_sha256": "c" * 64,
+            "files": [{"path": "x.py", "blob": "d" * 40}],
+            "changed_files": ["x.py"],
+        }
+        (staged / "snapshot.json").write_text(json.dumps(snapshot), encoding="utf-8")
+    monkeypatch.setattr(runner, "STAGING", staging)
     run_id = "20261217T120000Z_aaaaaaaaaa"
     prior = tmp_path / run_id
     prior.mkdir()
@@ -190,7 +203,13 @@ def test_prior_gate_is_bound_to_current_run_evidence(
         encoding="utf-8",
     )
     fixture = {"path": "/fixture.json", "sha256": "e" * 64}
-    tooling = {"lock_sha256": "f" * 64, "requirements": ["ruff==0.16.3"]}
+    tooling = {
+        "name": "cripta-devtest-launcher", "schema": 2,
+        "runner": "operations/infrastructure/dev_test_runner.py",
+        "venv": {"lock_sha256": "f" * 64, "requirements": ["ruff==0.16.3"]},
+    }
+    baseline_snapshot_sha = runner._sha256(staging / ("a" * 40) / "snapshot.json")
+    fix_snapshot_sha = runner._sha256(staging / ("c" * 40) / "snapshot.json")
     plan = {
         "id": runner.CONTROL_PLAN_ID, "role": "baseline", "source_commit": "a" * 40,
     }
@@ -211,6 +230,7 @@ def test_prior_gate_is_bound_to_current_run_evidence(
         "prior_receipt_sha256": "d" * 64, "fixture": fixture, "tooling": tooling,
         "control_plan": plan,
     }
+    manifest["tooling"] = {**tooling, "snapshot_manifest_sha256": baseline_snapshot_sha}
     (prior / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     current = {
         "prior_run_id": run_id, "source_commit": "c" * 40, "reviewed_main": "b" * 40,
@@ -219,6 +239,7 @@ def test_prior_gate_is_bound_to_current_run_evidence(
             "id": runner.CONTROL_PLAN_ID, "role": "fix", "source_commit": "c" * 40,
         },
     }
+    current["tooling"] = {**tooling, "snapshot_manifest_sha256": fix_snapshot_sha}
     assert runner._prior_gate_proven(current) is True
     receipt_path.write_text(json.dumps({**receipt, "log_sha256": "0" * 64}), encoding="utf-8")
     assert runner._prior_gate_proven(current) is False
