@@ -2882,7 +2882,9 @@ def test_gateway_preparation_is_the_current_reviewed_request():
         "dependency_digest": (
             "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21"
         ),
-        "prior_manifest_sha256": "eaa317a29475f27e1952980923871f3808f48817c4bf74a965a445ed6cc7779c",
+        "prior_manifest_sha256": (
+            "eaa317a29475f27e1952980923871f3808f48817c4bf74a965a445ed6cc7779c"
+        ),
         "prior_unit_sha256": "e6b2fa72188b12c47d39b11638e56b4fcefe22ca631240593f6ab8120e14136f",
         "prior_binding_main": "1a2f83f0d092802c9ac7a1b2da10a40c8d07187c",
         "prior_binding_request_sha256": "df93fc80b25cfca78d55589c5123138f079f14b781a51a57680239d90018bd7a",
