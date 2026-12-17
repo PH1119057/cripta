@@ -185,6 +185,7 @@ def _validate_manifest(manifest: dict) -> None:
         if (
             not item_path
             or item_path.startswith(("/", "\\"))
+            or "\\" in item_path
             or path_obj.is_absolute()
             or ".." in path_obj.parts
         ):
