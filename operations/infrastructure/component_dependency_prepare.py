@@ -5630,7 +5630,7 @@ def activate_sealed_successor(
             admission: Callable[..., dict[str, str]] | None, *, preinitial: bool = False,
         ) -> str:
             return _activate_sealed_successor_locked(
-                raw, selection, prepared, plan, dependency=dependency, reviewed_main=request_reviewed_main,
+                raw, selection, prepared, plan, dependency=dependency, reviewed_main=reviewed_main,
                 git_bytes=git_bytes, reviewed_check=reviewed_check, state_root=state_root,
                 backup_root=backup_root, ordinary_compatibility=compatibility,
                 observer_admission=admission,
@@ -5643,7 +5643,7 @@ def activate_sealed_successor(
                   and not _registry_transition_required(state_root, raw),
                   "SUCCESSOR_PREINITIAL_AUTHORITY_SCOPE")
             return _run_preinitial_successor_locked(
-                raw, selection, prepared, plan, reviewed_main=request_reviewed_main, git_bytes=git_bytes,
+                raw, selection, prepared, plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
                 lock_path=lock_path, lock_fd=fd, actuate=actuate,
             )
@@ -5657,7 +5657,7 @@ def activate_sealed_successor(
                   and (plan["component"] not in _SUCCESSOR_ADDITIONAL_SOURCES
                        or _file_successor_plan(plan)), "SUCCESSOR_REGISTRY_LEGACY_SCOPE")
             return _run_registry_successor_locked(
-                raw, selection, prepared, plan, reviewed_main=request_reviewed_main, git_bytes=git_bytes,
+                raw, selection, prepared, plan, reviewed_main=reviewed_main, git_bytes=git_bytes,
                 source_check=reviewed_check, state_root=state_root, backup_root=backup_root,
                 lock_path=lock_path, lock_fd=fd, evidence=registry_evidence, actuate=actuate,
             )
