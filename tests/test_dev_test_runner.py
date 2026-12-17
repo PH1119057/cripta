@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import stat
 import tarfile
 from pathlib import Path
 
@@ -270,6 +271,27 @@ def test_recursive_ownership_refuses_symlink_targets(
         runner._chown_tree(tree)
     assert os.stat(outside).st_uid >= 0
     assert not any(str(outside) in repr(call) for call in calls)
+
+
+def test_fixture_copy_preserves_git_executable_mode_without_links(
+    tmp_path: Path,
+) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX mode semantics required")
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    source.mkdir()
+    executable = source / "tool"
+    executable.write_text("#!/bin/sh\n", encoding="utf-8")
+    executable.chmod(0o755)
+    runner._copy_tree_without_venv(source, destination)
+    copied = destination / "tool"
+    assert copied.read_text(encoding="utf-8") == "#!/bin/sh\n"
+    assert stat.S_IMODE(copied.stat().st_mode) == 0o755
+    assert not copied.is_symlink()
+    copied.chmod(0o600)
+    runner._reconcile_fixture_modes(source, destination)
+    assert stat.S_IMODE(copied.stat().st_mode) == 0o755
 
 
 def test_unit_name_accepts_canonical_uppercase_run_id() -> None:

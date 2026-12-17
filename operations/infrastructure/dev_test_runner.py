@@ -617,7 +617,30 @@ def _copy_tree_without_venv(source: Path, destination: Path) -> None:
             _copy_tree_without_venv(item, target)
         elif item.is_file():
             shutil.copyfile(item, target)
-            os.chmod(target, 0o600)
+            source_mode = stat.S_IMODE(item.stat().st_mode)
+            os.chmod(target, source_mode & 0o755)
+        else:
+            raise RunnerBlocked("FIXTURE_SOURCE_SPECIAL_FILE")
+
+
+def _reconcile_fixture_modes(source: Path, destination: Path) -> None:
+    """Repair only disposable-copy modes, never candidate bytes or links."""
+    if source.is_symlink() or not source.is_dir() or destination.is_symlink():
+        raise RunnerBlocked("FIXTURE_RECONCILIATION_ROOT_INVALID")
+    for item in source.iterdir():
+        if item.name == ".venv":
+            continue
+        target = destination / item.name
+        if item.is_symlink() or target.is_symlink():
+            raise RunnerBlocked("FIXTURE_RECONCILIATION_SYMLINK")
+        if item.is_dir():
+            if not target.is_dir():
+                raise RunnerBlocked("FIXTURE_RECONCILIATION_DIRECTORY_MISSING")
+            _reconcile_fixture_modes(item, target)
+        elif item.is_file():
+            if not target.is_file():
+                raise RunnerBlocked("FIXTURE_RECONCILIATION_FILE_MISSING")
+            os.chmod(target, stat.S_IMODE(item.stat().st_mode) & 0o755)
         else:
             raise RunnerBlocked("FIXTURE_SOURCE_SPECIAL_FILE")
 
@@ -626,9 +649,6 @@ def prepare_fixture() -> str:
     """Make a disposable fixture copy; never mutate registered P90 paths."""
     _ensure_root()
     destination = CANDIDATE_PARENT
-    marker = destination / HISTORICAL / "INSTALLED_COMMIT"
-    if marker.exists():
-        return str(destination)
     source = PROD_CANDIDATE / HISTORICAL
     receipt = PROD_CANDIDATE / "runs" / "20261217T061915Z_4a057d7e33.json"
     log = receipt.with_suffix(".preflight.log")
@@ -636,6 +656,10 @@ def prepare_fixture() -> str:
     for path in (source, receipt, log, subject):
         if path.is_symlink() or not path.exists():
             raise RunnerBlocked("FIXTURE_SOURCE_MISSING_OR_SYMLINK")
+    marker = destination / HISTORICAL / "INSTALLED_COMMIT"
+    if marker.exists():
+        _reconcile_fixture_modes(source, destination / HISTORICAL)
+        return str(destination)
     candidate = destination / HISTORICAL
     candidate.mkdir(mode=0o700)
     _copy_tree_without_venv(source, candidate)
