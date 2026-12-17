@@ -459,8 +459,10 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
             root = Path(directory)
             candidate = root / candidate_sha
             candidate.mkdir()
+            candidate.chmod(0o700)
             runs = root / "runs"
             runs.mkdir()
+            runs.chmod(0o700)
             run_id = "20261217T061915Z_4a057d7e33"
             receipt_path = runs / (run_id + ".json")
             log_path = runs / (run_id + ".preflight.log")
