@@ -24,6 +24,7 @@ from uuid import uuid4
 _REPO = Path("/data/cripta/research/worktrees/p90_causal_c2_865_20261119")
 _REVIEWED_SOURCE = Path("/srv/cripta/source_checkout")
 _PARENT = Path("/data/cripta/research/testenvs/p90_causal_candidate_865")
+_RESEARCH_WORKTREES = Path("/data/cripta/research/worktrees")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _RUN_ID = re.compile(r"^[0-9]{8}T[0-9]{6}Z_[a-f0-9]{10}$")
@@ -98,6 +99,33 @@ def _path_owned(path: Path, *, create: bool = False):
     stat = path.stat()
     if stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
         raise CandidateBlocked("EXPECTED_PRIVATE_OWNER_MODE")
+
+
+def _reviewed_source_root(root: Path | None, reviewed_main: str) -> Path:
+    """Resolve reviewed tooling without allowing candidate/source confusion.
+
+    The installed runner defaults to the protected operational mirror.  A
+    pre-merge research rehearsal may use one disposable data-disk worktree,
+    but only when its exact reviewed commit and clean, actor-owned identity
+    are proven before any candidate bytes are executed.
+    """
+    if not _SHA.fullmatch(reviewed_main):
+        raise CandidateBlocked("REVIEWED_MAIN_INVALID")
+    selected = _REVIEWED_SOURCE if root is None else root
+    if selected.is_symlink() or selected.resolve() != selected or not selected.is_dir():
+        raise CandidateBlocked("REVIEWED_SOURCE_ROOT_INVALID")
+    info = selected.stat()
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise CandidateBlocked("REVIEWED_SOURCE_ROOT_IDENTITY")
+    if root is not None and not selected.is_relative_to(_RESEARCH_WORKTREES):
+        raise CandidateBlocked("REVIEWED_SOURCE_ROOT_SCOPE")
+    head = _checked(["git", "-C", str(selected), "rev-parse", "HEAD"], timeout=20)
+    dirty = _checked(
+        ["git", "-C", str(selected), "status", "--porcelain=v1"], timeout=20,
+    )
+    if head != reviewed_main or dirty:
+        raise CandidateBlocked("REVIEWED_SOURCE_ROOT_SHA_OR_CLEAN_MISMATCH")
+    return selected
 
 
 def _archive(candidate: Path, sha: str, repo: Path = _REPO):
@@ -529,7 +557,8 @@ def _verify_existing_archive(repo: Path, candidate: Path, sha: str) -> None:
 
 def run(sha: str, reviewed_main: str | None = None, *,
         runner_commit: str | None = None, existing_receipt: str | None = None,
-        directed_subject: str | None = None) -> int:
+        directed_subject: str | None = None,
+        reviewed_source_root: Path | None = None) -> int:
     started = datetime.now(UTC)
     run_id = started.strftime("%Y%m%dT%H%M%SZ") + "_" + uuid4().hex[:10]
     manifest = {
@@ -552,7 +581,10 @@ def run(sha: str, reviewed_main: str | None = None, *,
                     and runner_commit is None and reviewed_main is None)
                 or (runner_commit is not None and reviewed_main is not None)):
             raise CandidateBlocked("CANDIDATE_REHEARSAL_MODE")
-        repo = _REPO if reviewed_main is None else _REVIEWED_SOURCE
+        reviewed_source = None
+        if reviewed_main is not None:
+            reviewed_source = _reviewed_source_root(reviewed_source_root, reviewed_main)
+        repo = _REPO if reviewed_source is None else reviewed_source
         if repo.resolve() != repo or not repo.is_dir():
             raise CandidateBlocked("WORKTREE_INVALID")
         head = _checked(["git", "-C", str(repo), "rev-parse", "HEAD"], timeout=20)
@@ -608,7 +640,7 @@ def run(sha: str, reviewed_main: str | None = None, *,
             _verify_rehearsed_source_bytes(repo, candidate, sha)
             print("CANDIDATE_ARCHIVE_HASHES=PASS", flush=True)
             subject = Path(directed_subject).resolve() if directed_subject else None
-            reviewed_runner = _REVIEWED_SOURCE if reviewed_main is not None else None
+            reviewed_runner = reviewed_source
             if subject is not None:
                 info = subject.lstat()
                 subject_root = (_PARENT / "runs").resolve()
@@ -664,10 +696,15 @@ def main(argv=None):
     parser.add_argument("--runner-commit")
     parser.add_argument("--existing-receipt")
     parser.add_argument("--directed-subject")
+    parser.add_argument("--reviewed-source-root")
     options = parser.parse_args(argv)
     return run(options.expected_commit, options.reviewed_main,
                runner_commit=options.runner_commit, existing_receipt=options.existing_receipt,
-               directed_subject=options.directed_subject)
+               directed_subject=options.directed_subject,
+               reviewed_source_root=(
+                   Path(options.reviewed_source_root)
+                   if options.reviewed_source_root else None
+               ))
 
 
 if __name__ == "__main__":
