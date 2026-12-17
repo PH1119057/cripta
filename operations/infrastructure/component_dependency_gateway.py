@@ -505,20 +505,42 @@ def _prior_operator_binding(
 
 def _verify_gateway_rollback_checkpoint(
     root: Path, manifest: bytes, bindings: dict[str, bytes],
-    *, legacy_prior_operator_sha256: str | None,
+    *, legacy_missing_member: str | None = None,
+    legacy_missing_sha256: str | None = None,
 ) -> None:
-    """Verify a legacy bind checkpoint without materializing its old operator."""
-    operator = root / "prior.operator"
-    if operator.exists() or operator.is_symlink():
+    """Verify a legacy checkpoint without materializing an omitted member."""
+    missing = tuple(
+        name for name in bindings
+        if not ((root / name).exists() or (root / name).is_symlink())
+    )
+    if not missing:
         host._verify_rollback_checkpoint(root, manifest, bindings)
         return
-    need(legacy_prior_operator_sha256 is not None,
-         "LEGACY_PRIOR_OPERATOR_CHECKPOINT_SCOPE")
-    need(dep.digest(bindings["prior.operator"]) == legacy_prior_operator_sha256,
-         "LEGACY_PRIOR_OPERATOR_CHECKPOINT_DIGEST")
-    retained = {name: value for name, value in bindings.items()
-                if name != "prior.operator"}
+    need(missing == (legacy_missing_member,) and legacy_missing_sha256 is not None,
+         "LEGACY_OPERATOR_CHECKPOINT_SCOPE")
+    assert legacy_missing_member is not None
+    need(dep.digest(bindings[legacy_missing_member]) == legacy_missing_sha256,
+         "LEGACY_OPERATOR_CHECKPOINT_DIGEST")
+    retained = {name: value for name, value in bindings.items() if name not in missing}
     host._verify_rollback_checkpoint(root, manifest, retained)
+
+
+def _gateway_registry_members(
+    current: dict[str, bytes], selected: dict[str, bytes], *,
+    legacy_prior_operator_sha256: str | None,
+    legacy_candidate_operator_missing: bool,
+) -> dict[str, bytes]:
+    """Re-attest an old successor whose checkpoint predates operator binding."""
+    need(set(current) == set(selected), "REGISTRY_GATEWAY_MEMBER_SCOPE")
+    if current == selected:
+        return selected
+    need(legacy_candidate_operator_missing, "REGISTRY_GATEWAY_OPERATOR_SCOPE")
+    need(all(current[name] == selected[name] for name in _GATEWAY_MEMBERS
+             if name != "operator"), "REGISTRY_GATEWAY_MEMBER_DRIFT")
+    need(legacy_prior_operator_sha256 is not None
+         and dep.digest(current["operator"]) == legacy_prior_operator_sha256,
+         "REGISTRY_GATEWAY_PRIOR_OPERATOR_DIGEST")
+    return {**selected, "operator": current["operator"]}
 
 
 @dataclass(frozen=True)
@@ -529,6 +551,7 @@ class GatewaySuccessor:
     manifest: bytes
     prior_meta: dict[str, Any]
     bindings: dict[str, bytes]
+    legacy_prior_operator_sha256: str | None
     verify_prior: Callable[[], None]
 
 
@@ -620,7 +643,8 @@ def successor_inputs(
              "SUCCESSOR_PRIOR_DRIFT")
         _verify_gateway_rollback_checkpoint(
             backup, proof, old_bindings,
-            legacy_prior_operator_sha256=legacy_prior_operator_sha256,
+            legacy_missing_member="prior.operator",
+            legacy_missing_sha256=legacy_prior_operator_sha256,
         )
 
     verify_prior()
@@ -643,7 +667,7 @@ def successor_inputs(
         "prior.operator": read_file(_OLD_OPERATOR, 0, 0o755),
         "candidate.operator": (root / _WRAPPER).read_bytes(),
         "prior.deploy": prior_deploy, "candidate.deploy": marker,
-    }, verify_prior)
+    }, legacy_prior_operator_sha256, verify_prior)
 
 
 def prepare_successor_locked(

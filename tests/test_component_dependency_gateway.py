@@ -154,11 +154,55 @@ def test_legacy_checkpoint_reattestation_omits_missing_operator(monkeypatch, tmp
 
     adapter._verify_gateway_rollback_checkpoint(
         backup, b"manifest", bindings,
-        legacy_prior_operator_sha256=hashlib.sha256(operator).hexdigest(),
+        legacy_missing_member="prior.operator",
+        legacy_missing_sha256=hashlib.sha256(operator).hexdigest(),
     )
 
     assert calls == [(backup, b"manifest", {"prior.service": b"service"})]
     assert not (backup / "prior.operator").exists()
+
+
+def test_legacy_gateway_registry_operator_reattestation_is_exact():
+    selected = {member: ("candidate-" + member).encode()
+                for member in adapter._GATEWAY_MEMBERS}
+    current = {**selected, "operator": b"legacy-operator"}
+
+    result = adapter._gateway_registry_members(
+        current, selected,
+        legacy_prior_operator_sha256=hashlib.sha256(current["operator"]).hexdigest(),
+        legacy_candidate_operator_missing=True,
+    )
+
+    assert result["operator"] == current["operator"]
+    assert result["service"] == selected["service"]
+
+    with pytest.raises(RuntimeError, match="REGISTRY_GATEWAY_PRIOR_OPERATOR_DIGEST"):
+        adapter._gateway_registry_members(
+            current, selected,
+            legacy_prior_operator_sha256=hashlib.sha256(b"wrong").hexdigest(),
+            legacy_candidate_operator_missing=True,
+        )
+
+
+def test_legacy_candidate_checkpoint_omits_operator_without_write(monkeypatch, tmp_path):
+    backup = tmp_path / "legacy-successor"
+    backup.mkdir()
+    operator = b"candidate-operator"
+    bindings = {"candidate.operator": operator, "candidate.service": b"service"}
+    calls = []
+    monkeypatch.setattr(
+        adapter.host, "_verify_rollback_checkpoint",
+        lambda root, manifest, retained: calls.append((root, manifest, retained)),
+    )
+
+    adapter._verify_gateway_rollback_checkpoint(
+        backup, b"manifest", bindings,
+        legacy_missing_member="candidate.operator",
+        legacy_missing_sha256=hashlib.sha256(operator).hexdigest(),
+    )
+
+    assert calls == [(backup, b"manifest", {"candidate.service": b"service"})]
+    assert not (backup / "candidate.operator").exists()
 
 
 def test_gateway_repeated_sealed_dashboard_binding_preserves_exact_template():
