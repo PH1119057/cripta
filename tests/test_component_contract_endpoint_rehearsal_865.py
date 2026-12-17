@@ -409,8 +409,10 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
             subject.chmod(0o600)
             worktrees = root / "worktrees"
             worktrees.mkdir()
+            worktrees.chmod(0o700)
             reviewed_root = worktrees / "reviewed"
             reviewed_root.mkdir()
+            reviewed_root.chmod(0o700)
 
             def checked(command, **_kwargs):
                 return reviewed_main if command[3] == "rev-parse" else ""
