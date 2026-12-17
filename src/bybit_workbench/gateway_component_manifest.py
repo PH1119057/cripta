@@ -157,7 +157,7 @@ def _validate_deploy_history(row: dict[str, Any], root: Path, manifest_hash: str
         Path("/etc/cripta/release.env"), gid=gid(), mode=0o640)), "GATEWAY_RELEASE_ENV_DRIFT")
     from bybit_workbench.gateway_release_probe import validate_receipt, validate_safety_snapshot
 
-    validate_safety_snapshot(row["safety_preflight"])
+    validate_safety_snapshot(row["safety_preflight"], historical=True)
     validate_receipt(row["compatibility_receipt"], root=root)
     started = datetime.fromisoformat(row["safety_preflight"]["checked_at"])
     checked = datetime.fromisoformat(row["compatibility_receipt"]["checked_at"])
