@@ -654,7 +654,7 @@ def _prepare_tooling(payload: Path) -> dict:
         shutil.rmtree(temporary)
     try:
         result = subprocess.run(
-            [sys.executable, "-m", "venv", str(temporary)],
+            [sys.executable, "-m", "venv", "--copies", str(temporary)],
             capture_output=True, text=True, check=False, timeout=120,
         )
         if result.returncode:
