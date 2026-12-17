@@ -60,6 +60,25 @@ Ubuntu production design ради unrelated Windows behavior. Default CI —
 Ubuntu/Python 3.12; Windows runner не является merge/release gate. Safety/
 financial/Exchange/identity/backup/rollback/ARM gates остаются обязательными.
 
+### CORE mandatory server acceptance
+
+Для каждого server-runtime изменения заранее определи target server, штатный
+component route и acceptance criteria. Для CRIPTA target server — `robot`:
+Windows, WSL, локальные тесты и GitHub CI дают только предварительные evidence;
+обязательный server-stage закрывается фактическим запуском на `robot` в
+каноническом окружении. Для P90 применяй DEV §§59.7.4–59.7.6, для остальных
+компонентов — их собственные server checks.
+
+Проверяй exact candidate/tooling, реальную команду, actor/UID, зависимости,
+import paths и права. Подменённый runner или вручную сформированные PASS,
+log/receipt и test environment не являются доказательством. До server PASS
+зависимый cutover остановлен; после установки проверяются физические файлы,
+loaded code, behavior, stability соседей и rollback. CI, server rehearsal,
+deployment, liveness, behavior и financial gates фиксируются раздельно.
+ARM и торговля не следуют из technical acceptance. При отсутствии evidence —
+`NOT VERIFIED`; причинно связанный ремонт ведётся в одной ветке/PR. Полный
+канонический контракт: `docs/DEVELOPMENT_RELEASE_RULES_RU.md §50.7.4`.
+
 ### CORE: обязательная дисциплина одной ветки / PR
 
 Применять DEV §50.4/§50.7/§52.8–52.11 и META §17.7 как рабочий порядок,

@@ -3375,6 +3375,32 @@ and durable checkpoints. Preserve roadmap state in Issue, not new doc
 commits for each result.
 
 
+### 50.7.4 CORE mandatory server acceptance — OWNER DECISION 2026-12-17 (#865)
+
+Для каждого изменения server runtime целевой сервер, штатный маршрут проверки
+компонента и критерии приёмки определяются до публикации. Для CRIPTA целевой
+сервер — `robot`; Windows, WSL, локальные тесты, CI и временная Linux-среда
+дают только предварительные доказательства. Завершение server-stage требует
+фактического запуска на `robot` в предусмотренном каноном окружении. Для P90
+применяются также §§59.7.4–59.7.6; остальные компоненты используют свои
+канонические server checks.
+
+Server acceptance должна зафиксировать exact candidate и reviewed tooling,
+реальную команду, `cwd`, actor/UID, зависимости, import paths, права,
+физические файлы, загруженный код, фактическое поведение и стабильность
+соседних сервисов. Подменённый runner, вручную сформированные PASS/log/receipt
+или test environment, дающий преимущества, которых нет в штатном запуске,
+не являются доказательством. До обязательного server PASS зависимый cutover
+остаётся остановленным.
+
+CI, server rehearsal, deployment, runtime liveness, runtime behavior и
+financial gates фиксируются раздельно. ARM, торговые права, реальные ордера и
+сделки не следуют из technical acceptance. После установки проверяются весь
+физический deploy/rollback scope, загруженная версия, поведение, стабильность
+и recovery. При отсутствии доказательства статус — `NOT VERIFIED`; независимая
+разработка продолжается по §50.7. Один причинно связанный ремонт ведётся в
+одной ветке и PR, кроме исключений, прямо разрешённых §50.7.
+
 ## 51. Generic REAL readiness preparation and bounded service-start broker — OWNER DECISION 2026-11-02 (Issue #343)
 
 ARCH §52 owns capability boundaries. This section owns implementation, actor/path, release and recovery gates.
