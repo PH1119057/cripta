@@ -2888,8 +2888,12 @@ def test_gateway_preparation_is_the_current_reviewed_request():
         "prior_unit_sha256": (
             "e6b2fa72188b12c47d39b11638e56b4fcefe22ca631240593f6ab8120e14136f"
         ),
-        "prior_binding_main": "1a2f83f0d092802c9ac7a1b2da10a40c8d07187c",
-        "prior_binding_request_sha256": "df93fc80b25cfca78d55589c5123138f079f14b781a51a57680239d90018bd7a",
+        "prior_binding_main": (
+            "1a2f83f0d092802c9ac7a1b2da10a40c8d07187c"
+        ),
+        "prior_binding_request_sha256": (
+            "df93fc80b25cfca78d55589c5123138f079f14b781a51a57680239d90018bd7a"
+        ),
     }
 
 
