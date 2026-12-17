@@ -145,6 +145,7 @@ def test_legacy_checkpoint_reattestation_omits_missing_operator(monkeypatch, tmp
     backup.mkdir()
     operator = b"#!/bin/sh\nexit 0\n"
     bindings = {"prior.operator": operator, "prior.service": b"service"}
+    (backup / "prior.service").write_bytes(bindings["prior.service"])
     calls = []
 
     monkeypatch.setattr(
@@ -189,6 +190,7 @@ def test_legacy_candidate_checkpoint_omits_operator_without_write(monkeypatch, t
     backup.mkdir()
     operator = b"candidate-operator"
     bindings = {"candidate.operator": operator, "candidate.service": b"service"}
+    (backup / "candidate.service").write_bytes(bindings["candidate.service"])
     calls = []
     monkeypatch.setattr(
         adapter.host, "_verify_rollback_checkpoint",
