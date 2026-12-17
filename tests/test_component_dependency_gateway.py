@@ -105,9 +105,18 @@ def test_legacy_predecessor_operator_is_repaired_only_by_prepare(monkeypatch, tm
         return operator if path == adapter._OLD_OPERATOR else path.read_bytes()
 
     monkeypatch.setattr(adapter, "read_file", read)
-    monkeypatch.setattr(adapter.host, "_write", lambda path, data, *_: path.write_bytes(data))
-    monkeypatch.setattr(adapter.host, "_syncdir", lambda _path: None)
-    git = lambda *args: operator
+
+    def write(path, data, *_args):
+        path.write_bytes(data)
+
+    def syncdir(_path):
+        return None
+
+    def git(*_args):
+        return operator
+
+    monkeypatch.setattr(adapter.host, "_write", write)
+    monkeypatch.setattr(adapter.host, "_syncdir", syncdir)
 
     assert adapter._prior_operator_binding(
         backup, "a" * 40, prior_deploy, git, allow_stage=True,
