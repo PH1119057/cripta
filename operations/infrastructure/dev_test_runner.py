@@ -847,6 +847,7 @@ def _candidate_command(
     profile: str,
     reviewed_main: str,
     target: str | None = None,
+    run_dir: Path | None = None,
 ) -> list[str]:
     if PROFILES[profile]["kind"] == "pg16":
         candidate = PROD_CANDIDATE / HISTORICAL
@@ -857,6 +858,8 @@ def _candidate_command(
         ]
     if PROFILES[profile]["kind"] == "source_profile":
         command = list(PROFILES[profile]["command"])
+        if run_dir is not None and "pytest" in command:
+            command.extend(("-o", "cache_dir=" + str(run_dir / "cache" / "pytest")))
         if profile == "pytest-targeted":
             command.extend(_target_paths(target))
         return [str(TOOLING_VENV / "bin/python"), *command]
@@ -888,7 +891,7 @@ def child(run_id: str) -> int:
     if not isinstance(reviewed_main, str):
         raise RunnerBlocked("REVIEWED_MAIN_MISSING")
     target = manifest.get("target")
-    command = _candidate_command(payload, profile, reviewed_main, target)
+    command = _candidate_command(payload, profile, reviewed_main, target, run_dir)
     env = {
         "PATH": str(TOOLING_VENV / "bin") + ":/usr/bin:/bin", "HOME": str(run_dir / "home"),
         "TMPDIR": str(run_dir / "tmp"), "LANG": "C", "LC_ALL": "C",
@@ -898,8 +901,12 @@ def child(run_id: str) -> int:
         "PYTHONPYCACHEPREFIX": str(run_dir / "pycache"),
         "PYTHONPATH": os.pathsep.join((str(payload), str(payload / "src"),
                                         str(payload / "operations" / "infrastructure"))),
+        "RUFF_CACHE_DIR": str(run_dir / "cache" / "ruff"),
+        "MYPY_CACHE_DIR": str(run_dir / "cache" / "mypy"),
+        "XDG_CACHE_HOME": str(run_dir / "cache"),
     }
     (run_dir / "home").mkdir(mode=0o700, exist_ok=True)
+    (run_dir / "cache").mkdir(mode=0o700, exist_ok=True)
     manifest["state"] = "RUNNING"
     manifest["pythonpath"] = [item for item in env["PYTHONPATH"].split(os.pathsep)]
     _json(manifest_path, manifest)

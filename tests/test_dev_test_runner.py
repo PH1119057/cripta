@@ -141,6 +141,11 @@ def test_candidate_commands_use_static_profile_contract() -> None:
     assert "--directed-subject" in runner._candidate_command(
         Path("/run/payload"), "codex002-fix", "a" * 40,
     )
+    pytest_command = runner._candidate_command(
+        Path("/run/payload"), "pytest-targeted", "a" * 40,
+        "component-registry-schema", Path("/run/one"),
+    )
+    assert "cache_dir=" + str(Path("/run/one") / "cache" / "pytest") in pytest_command
 
 
 def test_progress_control_rejects_arbitrary_failure_without_prior_gate() -> None:
