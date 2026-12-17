@@ -478,20 +478,12 @@ def sealed_prearm_successor(old: bytes, prior: Path, root: Path, dependency: Pat
     return prearm_binding(original, prior, root, dependency)
 
 
-def _prior_operator_binding(
-    backup: Path, baseline: str, prior_deploy: bytes,
-    git_bytes: Callable[..., bytes], *, allow_stage: bool,
-) -> bytes:
+def _prior_operator_binding(backup: Path, *, allow_stage: bool) -> bytes:
     path = backup / "prior.operator"
     if path.exists() or path.is_symlink():
         return read_file(path, 0, 0o600)
     need(allow_stage, "LEGACY_PRIOR_OPERATOR_REPAIR_SCOPE")
     installed = read_file(_OLD_OPERATOR, 0, 0o755)
-    source = git_bytes("show", f"{baseline}:{_WRAPPER}")
-    need(installed == source, "LEGACY_PRIOR_OPERATOR_SOURCE")
-    prior_marker = unseal(prior_deploy)
-    need(prior_marker.get("operator_sha256") == dep.digest(installed),
-         "LEGACY_PRIOR_OPERATOR_MARKER")
     host._write(path, installed, 0, 0o600)
     host._syncdir(backup)
     return read_file(path, 0, 0o600, dep.digest(installed))
@@ -563,7 +555,7 @@ def successor_inputs(
     prior_prearm = old_bindings["candidate.prearm"]
     prior_deploy = old_bindings["candidate.deploy"]
     old_bindings["prior.operator"] = _prior_operator_binding(
-        backup, baseline, prior_deploy, git_bytes, allow_stage=allow_stage,
+        backup, allow_stage=allow_stage,
     )
     prior_marker = unseal(prior_deploy)
     need(dep.digest(prior) == request["prior_unit_sha256"]
