@@ -4502,8 +4502,6 @@ def _run_registry_successor_locked(
     )
     key = _hash(raw)
     saved_transition = adapter.saved_transition(key, scope)
-    if _JOB_ACTIVATION_RECONCILE.get():
-        _need(saved_transition is not None, "JOB_REGISTRY_RECONCILE_INTENT_REQUIRED")
     candidate, readback = evidence(
         adapter=adapter, scope=dict(scope), request_sha256=key, reviewed_main=reviewed_main,
         git_bytes=git_bytes, source_check=source_check, state_root=state_root,
@@ -4539,7 +4537,10 @@ def _run_registry_successor_locked(
             return "COMPONENT_GENERATION_ROLLED_BACK"
 
     guard()
-    result = adapter.transition_activation(candidate, readback).run(
+    activation = adapter.transition_activation(candidate, readback)
+    if _JOB_ACTIVATION_RECONCILE.get() and saved_transition is None:
+        _need(activation.prove_unstarted(key), "JOB_REGISTRY_RECONCILE_INTENT_REQUIRED")
+    result = activation.run(
         request_sha256=key, scope=scope, source_check=guard, actuate=apply,
     )
     _need(result in ("ACTIVATED", "NOT_ACTIVATED"), "REGISTRY_SUCCESSOR_TERMINAL")
