@@ -54,6 +54,7 @@ TRUSTED = Path(os.environ.get(
     "DEV_TEST_TRUSTED_LAUNCHER", "/usr/local/libexec/cripta-devtest-launcher"
 ))
 TRUSTED_CHILD = Path(os.environ.get("DEV_TEST_TRUSTED_LAUNCHER_CHILD", str(TRUSTED)))
+TRUSTED_CHILD_SCRIPT = os.environ.get("DEV_TEST_TRUSTED_LAUNCHER_CHILD_SCRIPT")
 RUNUSER = Path("/usr/sbin/runuser")
 ACTOR = 107
 GROUP = 109
@@ -1156,6 +1157,20 @@ def launch(
     metadata = _read_json(staged / "snapshot.json")
     if metadata.get("source_commit") != snapshot:
         raise RunnerBlocked("STAGED_SNAPSHOT_IDENTITY")
+    child_script = None
+    if TRUSTED_CHILD_SCRIPT is not None:
+        child_script = Path(TRUSTED_CHILD_SCRIPT)
+        try:
+            info = child_script.lstat()
+        except OSError as exc:
+            raise RunnerBlocked("REVIEWED_CHILD_SCRIPT_UNAVAILABLE") from exc
+        if (
+            child_script.is_symlink() or child_script.resolve() != child_script
+            or not child_script.is_relative_to((staged / "payload").resolve())
+            or not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) & 0o022
+        ):
+            raise RunnerBlocked("REVIEWED_CHILD_SCRIPT_IDENTITY")
     selected_paths = _selected_paths(profile, metadata, target)
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid4().hex[:10]
     run_dir = RUNS / run_id
@@ -1234,7 +1249,10 @@ def launch(
         "--setenv=DEV_TEST_SANDBOX_TOOLING_VENV=/data/cripta/research/devtest/dev-env-001/tooling-venv",
         "--setenv=DEV_TEST_TRUSTED_LAUNCHER=" + str(TRUSTED_CHILD),
     ))
-    command.extend((str(TRUSTED_CHILD), "child", "--run-id", run_id))
+    child_command = [str(TRUSTED_CHILD)]
+    if child_script is not None:
+        child_command.append(str(child_script))
+    command.extend((*child_command, "child", "--run-id", run_id))
     result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=30)
     if result.returncode:
         manifest["state"] = "LAUNCH_FAILED"
