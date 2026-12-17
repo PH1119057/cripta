@@ -59,3 +59,4 @@ def test_plan_requires_one_unambiguous_anchor() -> None:
 def test_installer_targets_the_canonical_config_and_unit() -> None:
     assert Path("/etc/postgresql/16/main/pg_hba.conf") == hba.TARGET
     assert hba.POSTGRES_UNIT == "postgresql@16-main.service"
+    assert hba.RUNUSER == "/usr/sbin/runuser"
