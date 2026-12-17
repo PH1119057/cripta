@@ -149,6 +149,9 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
             proof = rehearsal.run(path, candidate_root=ROOT.resolve())
             run_id = "20261217T010203Z_abcdef1234"
             run_path = root / "runs" / (run_id + ".json")
+            receipt_path = Path(
+                "/data/cripta/research/testenvs/p90_causal_candidate_865/runs"
+            ) / (run_id + ".json")
             log = b"\n".join((
                 b"C0_CANDIDATE_GRAPH=PASS", b"C1_CAUSAL_SIMULATED=PASS",
                 b"C2_PG16_SOURCE_LOCK_ROLE=PASS",
@@ -161,14 +164,16 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
             ))
             receipt = backfill._canonical({
                 "id": run_id, "expected_commit": subject["candidate_release"]["source_commit"],
-                "candidate_root": str(root / subject["candidate_release"]["source_commit"]),
+                "candidate_root": str(
+                    receipt_path.parent.parent / subject["candidate_release"]["source_commit"]
+                ),
                 "state": "PASS", "test_cluster_stopped": True,
                 "mode": "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL",
                 "reviewed_main": subprocess.check_output(
                     ["git", "rev-parse", "HEAD"], cwd=ROOT,
                 ).decode("ascii").strip(),
                 "github_tree_inventory_sha256": "2" * 64,
-                "preflight_log": str(run_path.with_suffix(".preflight.log")),
+                "preflight_log": str(receipt_path.with_suffix(".preflight.log")),
                 "preflight_log_sha256": backfill.digest(log),
                 "prod_db_changed": False, "prod_services_changed": False,
                 "prod_symlink_changed": False, "exchange_mutation": False,
@@ -183,9 +188,9 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
                 identity["id"] == run_id,
                 identity["expected_commit"] == subject["candidate_release"]["source_commit"],
                 identity["candidate_root"] == str(
-                    run_path.parent.parent / subject["candidate_release"]["source_commit"]
+                    receipt_path.parent.parent / subject["candidate_release"]["source_commit"]
                 ),
-                identity["preflight_log"] == str(run_path.with_suffix(".preflight.log")),
+                identity["preflight_log"] == str(receipt_path.with_suffix(".preflight.log")),
                 identity["preflight_log_sha256"] == reference["log_sha256"],
                 identity["state"] == "PASS",
                 identity["test_cluster_stopped"] is True,
@@ -197,7 +202,7 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
                 )),
             )), identity)
             backfill.verify_candidate_contract_rehearsal(
-                subject, reference, receipt, log, receipt_path=run_path,
+                subject, reference, receipt, log, receipt_path=receipt_path,
             )
             reviewed_attestation = backfill._canonical({
                 "subject": subject, "rehearsal": reference,
@@ -230,7 +235,7 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
                         subject, {"run_id": run_id,
                                   "receipt_sha256": backfill.digest(variant_receipt),
                                   "log_sha256": backfill.digest(variant)},
-                        variant_receipt, variant, receipt_path=run_path,
+                        variant_receipt, variant, receipt_path=receipt_path,
                     )
 
             verify_variant(proof, missing=True)
