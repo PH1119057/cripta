@@ -91,6 +91,36 @@ def test_seal_cannot_be_relabelled():
     with pytest.raises(RuntimeError, match="GATEWAY_SEAL"):
         adapter.unseal(json.dumps(row).encode())
 
+
+def test_legacy_predecessor_operator_is_repaired_only_by_prepare(monkeypatch, tmp_path):
+    operator = b"#!/bin/sh\nexit 0\n"
+    backup = tmp_path / "backup"
+    backup.mkdir()
+    prior_deploy = adapter.seal({
+        "schema": "CRIPTA_GATEWAY_DEPENDENCY_DEPLOY_V3",
+        "operator_sha256": adapter.dep.digest(operator),
+    })
+
+    def read(path, *_args, **_kwargs):
+        return operator if path == adapter._OLD_OPERATOR else path.read_bytes()
+
+    monkeypatch.setattr(adapter, "read_file", read)
+    monkeypatch.setattr(adapter.host, "_write", lambda path, data, *_: path.write_bytes(data))
+    monkeypatch.setattr(adapter.host, "_syncdir", lambda _path: None)
+    git = lambda *args: operator
+
+    assert adapter._prior_operator_binding(
+        backup, "a" * 40, prior_deploy, git, allow_stage=True,
+    ) == operator
+    assert (backup / "prior.operator").read_bytes() == operator
+
+    with pytest.raises(RuntimeError, match="LEGACY_PRIOR_OPERATOR_REPAIR_SCOPE"):
+        adapter._prior_operator_binding(
+            tmp_path / "activation-backup", "a" * 40, prior_deploy, git,
+            allow_stage=False,
+        )
+
+
 def test_gateway_repeated_sealed_dashboard_binding_preserves_exact_template():
     template = (ROOT / adapter._DASH_TEMPLATE).read_bytes()
     prior = unit_bytes(template, PRIOR, BUNDLE, dashboard=True)
