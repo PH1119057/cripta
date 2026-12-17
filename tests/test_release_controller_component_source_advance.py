@@ -632,12 +632,19 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
         "re": __import__("re"),
         "ControllerError": RuntimeError,
     }
+    management_recovery = "9" * 40
+    management_recovery_tree = "8" * 40
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(controller_path), "exec"), ns)
     current_source = {"main": TARGET, "tree": TREE}
     ns.update(
         _source_state=lambda: (current_source["main"], True),
         current_main=lambda: (current_source["main"], current_source["tree"]),
-        _job_resume_source=lambda _pinned, _tree: (REMOTE, REMOTE_TREE),
+        # The transport recovery is deliberately management-only.  A
+        # component resume must switch back to the full current reviewed tree
+        # before loading component modules.
+        _job_resume_source=lambda _pinned, _tree: (
+            management_recovery, management_recovery_tree,
+        ),
         _load_reviewed_job=lambda _target, _target_tree: component_job,
         _check_pinned_component_source=lambda *_args, **_kwargs: None,
         _component_git_bytes=lambda _command, _ref: b"verified-current-management-generation",
@@ -654,12 +661,14 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
     component_job.verify_job_budget = lambda *args, **kwargs: None
 
     worker_calls = []
+    worker_sources = []
     retained = None
 
     def worker(_job, current_plan, current_ledger, ordinal, _step, **kwargs):
         nonlocal retained
         reconcile = kwargs.get("reconcile", False)
         worker_calls.append((ordinal, reconcile))
+        worker_sources.append((kwargs["target"], kwargs["target_tree"], kwargs["source_gate"]))
         if reconcile:
             assert retained is not None
             assert current_ledger.unresolved_claim_exact(current_plan) == retained
@@ -720,6 +729,9 @@ def test_actual_controller_recovery_binds_before_next_worker_and_resume_is_termi
     )
     assert result == "COMPLETE"
     assert worker_calls == [(0, False), (0, True), (1, False)]
+    assert worker_sources[0] == (TARGET, TREE, (TARGET, TREE))
+    assert all(source == (REMOTE, REMOTE_TREE, (REMOTE, REMOTE_TREE))
+               for source in worker_sources[1:])
     assert ledger.component_execution_source(plan) == (REMOTE, REMOTE_TREE)
     assert ledger.snapshot(plan)[1][0].reviewed_main == TARGET
     assert ledger.snapshot(plan)[1][0].receipt_sha256 == "1" * 64
