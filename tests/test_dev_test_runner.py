@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import stat
@@ -80,6 +81,28 @@ def test_safe_archive_rejects_symlink(tmp_path: Path) -> None:
     manifest["package_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
     with pytest.raises(runner.RunnerBlocked, match="SPECIAL_FILE"):
         runner._extract_safe(archive, manifest, tmp_path / "dest")
+
+
+def test_safe_archive_preserves_only_executable_bits(tmp_path: Path) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX mode semantics required")
+    archive = tmp_path / "snapshot.tar"
+    data = b"#!/bin/sh\nprintf ok\\n\n"
+    path = "operations/tool"
+    manifest = _manifest(path)
+    manifest["files"][0]["blob"] = runner._git_blob_sha(data)
+    with tarfile.open(archive, "w") as tar:
+        info = tarfile.TarInfo("payload/" + path)
+        info.size = len(data)
+        info.mode = 0o6755
+        tar.addfile(info, io.BytesIO(data))
+    manifest["package_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+
+    destination = tmp_path / "dest"
+    runner._extract_safe(archive, manifest, destination)
+    extracted = destination / "payload" / path
+    assert extracted.read_bytes() == data
+    assert stat.S_IMODE(extracted.stat().st_mode) == 0o555
 
 
 def test_sandbox_properties_deny_network_and_production_paths(tmp_path: Path) -> None:

@@ -431,7 +431,10 @@ def _remove_tree(path: Path, allowed_root: Path) -> None:
         raise RunnerBlocked("CLEANUP_FAILED") from exc
 
 
-def _chmod_tree(path: Path, *, root_mode: int, dir_mode: int, file_mode: int) -> None:
+def _chmod_tree(
+    path: Path, *, root_mode: int, dir_mode: int, file_mode: int,
+    preserve_exec: bool = False,
+) -> None:
     """Apply modes inside a trusted tree without following symlinks."""
     if path.is_symlink() or not path.is_dir():
         raise RunnerBlocked("MODE_ROOT_INVALID")
@@ -447,7 +450,11 @@ def _chmod_tree(path: Path, *, root_mode: int, dir_mode: int, file_mode: int) ->
                 info = os.lstat(name, dir_fd=dirfd)
                 if stat.S_ISLNK(info.st_mode):
                     raise RunnerBlocked("SYMLINK_TREE_DENIED:" + name)
-                mode = dir_mode if stat.S_ISDIR(info.st_mode) else file_mode
+                if stat.S_ISDIR(info.st_mode):
+                    mode = dir_mode
+                else:
+                    execute_bits = stat.S_IMODE(info.st_mode) & 0o111
+                    mode = file_mode | execute_bits if preserve_exec else file_mode
                 os.chmod(name, mode, dir_fd=dirfd, follow_symlinks=False)
     except OSError as exc:
         raise RunnerBlocked("MODE_TREE_UPDATE_FAILED") from exc
@@ -527,7 +534,9 @@ def _extract_safe(archive: Path, manifest: JsonObject, destination: Path) -> Non
                 raise RunnerBlocked("SNAPSHOT_FILE_READ_FAILED")
             data = source.read()
             target.write_bytes(data)
-            os.chmod(target, 0o444)
+            # Keep only the executable-bit classes from the signed archive.
+            # Never carry setuid/setgid/sticky or archive write permissions.
+            os.chmod(target, 0o444 | (stat.S_IMODE(member.mode) & 0o111))
             if _git_blob_sha(data) != expected[rel]:
                 raise RunnerBlocked("SNAPSHOT_FILE_HASH_MISMATCH")
             actual.add(rel)
@@ -536,7 +545,10 @@ def _extract_safe(archive: Path, manifest: JsonObject, destination: Path) -> Non
     metadata = dict(manifest)
     metadata["staged_at_utc"] = _now()
     _json(destination / "snapshot.json", metadata, mode=0o444)
-    _chmod_tree(destination, root_mode=0o555, dir_mode=0o555, file_mode=0o444)
+    _chmod_tree(
+        destination, root_mode=0o555, dir_mode=0o555, file_mode=0o444,
+        preserve_exec=True,
+    )
     _chown_tree(destination, 0, 0)
 
 
@@ -1158,7 +1170,10 @@ def launch(
         (run_dir / "payload").mkdir(mode=0o700)
         (run_dir / "tmp").mkdir(mode=0o700)
         shutil.copytree(staged / "payload", run_dir / "payload", dirs_exist_ok=True)
-        _chmod_tree(run_dir / "payload", root_mode=0o700, dir_mode=0o555, file_mode=0o444)
+        _chmod_tree(
+            run_dir / "payload", root_mode=0o700, dir_mode=0o555, file_mode=0o444,
+            preserve_exec=True,
+        )
     except BaseException:
         _release_lock(run_id)
         if run_dir.exists():
