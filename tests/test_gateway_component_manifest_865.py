@@ -6,9 +6,9 @@ from datetime import UTC, datetime
 import pytest
 
 from bybit_workbench import gateway_component_manifest as manifest
+from bybit_workbench import gateway_release_probe as probe
 from bybit_workbench.component_identity_planner import IdentityBlocked, canonical, digest
 from bybit_workbench.gateway_component_manifest import checked_seal
-from bybit_workbench import gateway_release_probe as probe
 
 
 def test_gateway_seal_rejects_changed_component() -> None:
