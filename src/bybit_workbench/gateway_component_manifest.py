@@ -158,7 +158,7 @@ def _validate_deploy_history(row: dict[str, Any], root: Path, manifest_hash: str
     from bybit_workbench.gateway_release_probe import validate_receipt, validate_safety_snapshot
 
     validate_safety_snapshot(row["safety_preflight"], historical=True)
-    validate_receipt(row["compatibility_receipt"], root=root)
+    validate_receipt(row["compatibility_receipt"], root=root, historical=True)
     started = datetime.fromisoformat(row["safety_preflight"]["checked_at"])
     checked = datetime.fromisoformat(row["compatibility_receipt"]["checked_at"])
     deployed = datetime.fromisoformat(row["deployed_at"])
