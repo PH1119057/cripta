@@ -122,6 +122,7 @@ def _run_historical_reviewed_runner(subject_path: Path, candidate_root: Path,
     env = os.environ.copy()
     env["PYTHONPATH"] = os.pathsep.join((
         str(candidate_root), str(candidate_root / "src"),
+        str(candidate_root / "operations" / "infrastructure"),
         str(ROOT / "operations" / "infrastructure"), str(ROOT / "src"), str(ROOT),
     ))
     result = subprocess.run(
@@ -360,11 +361,12 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
                 (runs / (run_id + ".preflight.log")).write_bytes(b"actual reviewed runner log")
 
             geteuid_calls = 0
+            owner_uid = subject.stat().st_uid
 
             def geteuid():
                 nonlocal geteuid_calls
                 geteuid_calls += 1
-                return 107 if geteuid_calls == 1 else 0
+                return 107 if geteuid_calls == 1 else owner_uid
 
             with (
                 patch.object(archive, "_PARENT", parent),
