@@ -40,6 +40,13 @@ def test_profile_allowlist_is_small_and_explicit() -> None:
         "codex002-baseline",
         "codex002-fix",
         "codex002-c2",
+        "compile",
+        "ruff",
+        "mypy",
+        "pytest-targeted",
+        "linux",
+        "ipc",
+        "release-regression",
     }
     assert runner.PROFILES["codex002-baseline"]["expected_failure"] == (
         "CANDIDATE_PRIOR_RECEIPT_IDENTITY"
@@ -78,3 +85,61 @@ def test_sandbox_properties_deny_network_and_production_paths(tmp_path: Path) ->
     assert "/srv/cripta/runtime" in inaccessible
     assert "/etc/ssh" in inaccessible
     assert "CapabilityBoundingSet=" in props
+
+
+def test_progress_control_requires_real_next_failure() -> None:
+    state, failure, reason = runner._classify_control(
+        "codex002-fix", 2,
+        "CANDIDATE_OFFLINE_END_TO_END=FAIL:CANDIDATE_PRIOR_REVIEWED_TOOLING_EVIDENCE\n",
+    )
+    assert (state, failure) == ("CONTROL_PASS", "CANDIDATE_PRIOR_REVIEWED_TOOLING_EVIDENCE")
+    assert reason == "PROVEN_PROGRESS_TO_NEXT_FAILURE"
+
+
+@pytest.mark.parametrize(
+    ("output", "error"),
+    [
+        ("", "PROGRESS_CONTROL_NOT_PROVEN"),
+        ("CANDIDATE_OFFLINE_END_TO_END=FAIL:bad-value\n", "CONTROL_EVIDENCE_CORRUPT"),
+        ("CANDIDATE_OFFLINE_END_TO_END=FAIL:A\n"
+         "CANDIDATE_OFFLINE_END_TO_END=FAIL:B\n", "CONTROL_EVIDENCE_DUPLICATE"),
+        ("FOREIGN=CANDIDATE_OFFLINE_END_TO_END=FAIL:FOREIGN\n", "PROGRESS_CONTROL_NOT_PROVEN"),
+        ("CANDIDATE_OFFLINE_END_TO_END=PASS\n"
+         "CANDIDATE_OFFLINE_END_TO_END=FAIL:NEXT_STAGE\n", "CONTROL_EVIDENCE_CONTRADICTORY"),
+    ],
+)
+def test_progress_control_rejects_missing_corrupt_duplicate_foreign_or_contradictory_evidence(
+    output: str, error: str,
+) -> None:
+    state, failure, reason = runner._classify_control("codex002-fix", 2, output)
+    assert state == "FAIL"
+    assert failure is None
+    assert reason == error
+
+
+def test_expected_negative_control_requires_exact_original_failure() -> None:
+    state, failure, reason = runner._classify_control(
+        "codex002-baseline", 2,
+        "CANDIDATE_OFFLINE_END_TO_END=FAIL:CANDIDATE_PRIOR_RECEIPT_IDENTITY\n",
+    )
+    assert (state, failure) == ("CONTROL_PASS", "CANDIDATE_PRIOR_RECEIPT_IDENTITY")
+    assert reason == "EXPECTED_NEGATIVE_CONTROL"
+
+
+def test_candidate_commands_use_static_profile_contract() -> None:
+    command = runner._candidate_command(Path("/run/payload"), "compile")
+    assert command == ["/usr/bin/python3", "-m", "compileall", "-q", "."]
+    assert "--directed-subject" in runner._candidate_command(Path("/run/payload"), "codex002-fix")
+
+
+def test_exclusive_lock_rejects_second_writer(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    lock = tmp_path / "runner.lock"
+    monkeypatch.setattr(runner, "LOCK", lock)
+    monkeypatch.setattr(runner.os, "chown", lambda *_args: None, raising=False)
+    first = "20261217T120000Z_aaaaaaaaaa"
+    second = "20261217T120001Z_bbbbbbbbbb"
+    runner._acquire_lock(first, "owner-a")
+    with pytest.raises(runner.RunnerBlocked, match="RUN_LOCK_HELD"):
+        runner._acquire_lock(second, "owner-b")
+    runner._release_lock(first)
+    assert not lock.exists()

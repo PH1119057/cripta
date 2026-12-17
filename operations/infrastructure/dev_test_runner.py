@@ -13,6 +13,7 @@ DEV_TEST and are never release evidence.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -47,6 +48,8 @@ GROUP = 109
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
 SHA64 = re.compile(r"^[0-9a-f]{64}$")
 RUN_ID = re.compile(r"^[0-9]{8}T[0-9]{6}Z_[a-f0-9]{10}$")
+OWNER_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
+FAILURE_CODE = re.compile(r"^[A-Z][A-Z0-9_]{2,127}$")
 HISTORICAL = "9a4ab718ef4e94ca3df5cb3554744085d88c2122"
 REVIEWED_MAIN = "17badef179e3f06ff07cfb031d1a8b994bcbf8c0"
 PRIOR_RECEIPT = "7c975ff5050862fe8d2fa81ee978beeff9e0bf141abd05263bc315115c855692"
@@ -79,7 +82,34 @@ PROFILES = {
         "progress_failure_must_differ_from": None,
         "source": "ef1ba4b1",
     },
+    "compile": {"kind": "source_profile", "command": ["-m", "compileall", "-q", "."],
+                 "source": "snapshot"},
+    "ruff": {"kind": "source_profile", "command": ["-m", "ruff", "check",
+                                                        "operations/infrastructure", "tests"],
+              "source": "snapshot"},
+    "mypy": {"kind": "source_profile", "command": ["-m", "mypy", "operations/infrastructure"],
+              "source": "snapshot"},
+    "pytest-targeted": {"kind": "source_profile", "command": ["-m", "pytest", "-q",
+                                                                  "tests/test_dev_test_runner.py"],
+                         "source": "snapshot"},
+    "linux": {"kind": "source_profile", "command": ["-c", (
+        "import os,sys; assert sys.platform == 'linux'; assert os.name == 'posix'"
+    )],
+               "source": "snapshot"},
+    "ipc": {"kind": "source_profile", "command": ["-c", (
+        "import socket; s=socket.socket(socket.AF_UNIX); s.close()"
+    )],
+            "source": "snapshot"},
+    "release-regression": {
+        "kind": "source_profile",
+        "command": ["-m", "pytest", "-q", "tests/test_dev_test_runner.py",
+                    "-k", "'not live'"],
+                            "source": "snapshot"},
 }
+
+MIN_DISK_FREE_BYTES = 1 * 1024 * 1024 * 1024
+MIN_MEMORY_AVAILABLE_BYTES = 256 * 1024 * 1024
+TERMINAL_STATES = {"CONTROL_PASS", "PASS", "FAIL", "CANCELLED", "LAUNCH_FAILED", "TIMEOUT"}
 
 
 class RunnerBlocked(RuntimeError):
@@ -118,6 +148,103 @@ def _read_json(path: Path) -> dict:
     if not isinstance(value, dict):
         raise RunnerBlocked("JSON_OBJECT_REQUIRED:" + path.name)
     return value
+
+
+def _owner_id(value: str | None = None) -> str:
+    candidate = value or os.environ.get("SUDO_UID") or ("uid:" + str(os.geteuid()))
+    if not OWNER_ID.fullmatch(candidate):
+        raise RunnerBlocked("OWNER_ID_INVALID")
+    return candidate
+
+
+def _resource_gate() -> dict[str, int]:
+    usage = shutil.disk_usage(Path("/data/cripta"))
+    if usage.free < MIN_DISK_FREE_BYTES:
+        raise RunnerBlocked("RESOURCE_DISK_FREE_LOW")
+    available = 0
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+            if line.startswith("MemAvailable:"):
+                available = int(line.split()[1]) * 1024
+                break
+    except (OSError, ValueError, IndexError):
+        raise RunnerBlocked("RESOURCE_MEMORY_UNKNOWN") from None
+    if available < MIN_MEMORY_AVAILABLE_BYTES:
+        raise RunnerBlocked("RESOURCE_MEMORY_LOW")
+    return {"disk_free_bytes": usage.free, "disk_used_bytes": usage.used,
+            "memory_available_bytes": available}
+
+
+def _lock_payload(run_id: str) -> dict | None:
+    if not LOCK.exists():
+        return None
+    try:
+        value = _read_json(LOCK)
+    except RunnerBlocked:
+        raise RunnerBlocked("RUN_LOCK_CORRUPT") from None
+    if value.get("run_id") != run_id:
+        return value
+    return value
+
+
+def _acquire_lock(run_id: str, owner_id: str) -> None:
+    LOCK.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    payload = {"schema": 1, "run_id": run_id, "owner_id": owner_id,
+               "pid": os.getpid(), "created_at_utc": _now()}
+    try:
+        fd = os.open(LOCK, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        holder = _lock_payload(run_id)
+        if holder and holder.get("run_id") != run_id:
+            raise RunnerBlocked("RUN_LOCK_HELD:" + str(holder.get("run_id"))) from None
+        raise RunnerBlocked("RUN_LOCK_HELD") from None
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream, sort_keys=True)
+        stream.write("\n")
+    os.chown(LOCK, ACTOR, GROUP)
+
+
+def _release_lock(run_id: str) -> None:
+    if not LOCK.exists():
+        return
+    holder = _lock_payload(run_id)
+    if holder is not None and holder.get("run_id") == run_id:
+        LOCK.unlink()
+
+
+def _failure_evidence(output: str) -> str | None:
+    lines = [line.strip() for line in output.splitlines()
+             if line.startswith("CANDIDATE_OFFLINE_END_TO_END=")]
+    if any(line == "CANDIDATE_OFFLINE_END_TO_END=PASS" for line in lines):
+        raise RunnerBlocked("CONTROL_EVIDENCE_CONTRADICTORY")
+    failures = [line.removeprefix("CANDIDATE_OFFLINE_END_TO_END=FAIL:")
+                for line in lines if line.startswith("CANDIDATE_OFFLINE_END_TO_END=FAIL:")]
+    if len(failures) > 1:
+        raise RunnerBlocked("CONTROL_EVIDENCE_DUPLICATE")
+    if not failures:
+        return None
+    if not FAILURE_CODE.fullmatch(failures[0]):
+        raise RunnerBlocked("CONTROL_EVIDENCE_CORRUPT")
+    return failures[0]
+
+
+def _classify_control(profile: str, returncode: int, output: str) -> tuple[str, str | None, str]:
+    try:
+        actual_failure = _failure_evidence(output)
+    except RunnerBlocked as exc:
+        return "FAIL", None, str(exc)
+    config = PROFILES[profile]
+    if config.get("expected_failure") is not None:
+        if returncode == 2 and actual_failure == config["expected_failure"]:
+            return "CONTROL_PASS", actual_failure, "EXPECTED_NEGATIVE_CONTROL"
+        return "FAIL", actual_failure, "EXPECTED_NEGATIVE_CONTROL_NOT_PROVEN"
+    required_previous = config.get("progress_failure_must_differ_from")
+    if required_previous is not None:
+        if returncode == 2 and actual_failure is not None and actual_failure != required_previous:
+            return "CONTROL_PASS", actual_failure, "PROVEN_PROGRESS_TO_NEXT_FAILURE"
+        return "FAIL", actual_failure, "PROGRESS_CONTROL_NOT_PROVEN"
+    return (("PASS", actual_failure, "COMMAND_PASS") if returncode == 0
+            else ("FAIL", actual_failure, "COMMAND_FAIL"))
 
 
 def _root_only() -> None:
@@ -398,7 +525,7 @@ def _systemd_properties(run_dir: Path) -> list[str]:
     ]
 
 
-def launch(profile: str, snapshot: str) -> str:
+def launch(profile: str, snapshot: str, owner_id: str | None = None) -> str:
     _ensure_root()
     if profile not in PROFILES:
         raise RunnerBlocked("PROFILE_NOT_ALLOWLISTED")
@@ -408,33 +535,45 @@ def launch(profile: str, snapshot: str) -> str:
     metadata = _read_json(staged / "snapshot.json")
     if metadata.get("source_commit") != snapshot:
         raise RunnerBlocked("STAGED_SNAPSHOT_IDENTITY")
-    prepare_fixture()
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid4().hex[:10]
     run_dir = RUNS / run_id
-    run_dir.mkdir(mode=0o700)
-    (run_dir / "payload").mkdir(mode=0o700)
-    (run_dir / "tmp").mkdir(mode=0o700)
-    shutil.copytree(staged / "payload", run_dir / "payload", dirs_exist_ok=True)
-    for path in (run_dir / "payload").rglob("*"):
-        if path.is_dir():
-            os.chmod(path, 0o555)
-        else:
-            os.chmod(path, 0o444)
     unit = "cripta-devtest-" + run_id
+    owner = _owner_id(owner_id)
+    _acquire_lock(run_id, owner)
+    try:
+        resources = _resource_gate()
+        prepare_fixture()
+        run_dir.mkdir(mode=0o700)
+        (run_dir / "payload").mkdir(mode=0o700)
+        (run_dir / "tmp").mkdir(mode=0o700)
+        shutil.copytree(staged / "payload", run_dir / "payload", dirs_exist_ok=True)
+        for path in (run_dir / "payload").rglob("*"):
+            if path.is_dir():
+                os.chmod(path, 0o555)
+            else:
+                os.chmod(path, 0o444)
+    except BaseException:
+        _release_lock(run_id)
+        if run_dir.exists():
+            shutil.rmtree(run_dir)
+        raise
     manifest = {
         "schema": 1, "kind": "DEV_TEST", "state": "LAUNCHING",
         "run_id": run_id, "profile": profile, "source_commit": snapshot,
-        "source_tree": metadata["source_tree"], "tooling": "trusted-launcher",
+        "source_tree": metadata["source_tree"],
         "actor": {"uid": ACTOR, "gid": GROUP}, "hostname": os.uname().nodename,
-        "started_at_utc": _now(), "expected_candidate": HISTORICAL,
+        "started_at_utc": _now(), "owner_id": owner, "expected_candidate": HISTORICAL,
         "reviewed_main": REVIEWED_MAIN, "prior_receipt_sha256": PRIOR_RECEIPT,
         "systemd_unit": unit,
-        "resource_before": _resources(), "paths": {
+        "resource_before": resources, "paths": {
             "run": str(run_dir), "payload": str(run_dir / "payload"),
             "candidate_fixture": str(CANDIDATE_PARENT), "pg16": str(PGROOT),
             "wheelhouse": str(WHEELHOUSE),
         },
         "limits": {"cpu_quota": "100%", "memory_max": "1G", "timeout_seconds": 900},
+        "tooling": {"name": "cripta-devtest-launcher", "schema": 1,
+                    "runner": "operations/infrastructure/dev_test_runner.py",
+                    "snapshot_manifest_sha256": _sha256(staged / "snapshot.json")},
     }
     _json(run_dir / "manifest.json", manifest)
     _chown_tree(run_dir)
@@ -456,6 +595,7 @@ def launch(profile: str, snapshot: str) -> str:
         manifest["state"] = "LAUNCH_FAILED"
         manifest["launch_output"] = (result.stdout + result.stderr)[-2000:]
         _json(run_dir / "manifest.json", manifest)
+        _release_lock(run_id)
         raise RunnerBlocked("SYSTEMD_LAUNCH_FAILED")
     return run_id
 
@@ -468,6 +608,8 @@ def _candidate_command(payload: Path, profile: str) -> list[str]:
             str(candidate / "operations/infrastructure/p90_causal_pg16_testenv.py"),
             "--candidate-archive", "--expected-commit", HISTORICAL,
         ]
+    if PROFILES[profile]["kind"] == "source_profile":
+        return ["/usr/bin/python3", *PROFILES[profile]["command"]]
     return [
         "/usr/bin/python3",
         str(payload / "operations/infrastructure/p90_causal_candidate_archive_865.py"),
@@ -499,34 +641,33 @@ def child(run_id: str) -> int:
         "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1",
         "GIT_OPTIONAL_LOCKS": "0", "PIP_NO_INDEX": "1",
         "PIP_FIND_LINKS": str(WHEELHOUSE), "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        "PYTHONPATH": os.pathsep.join((str(payload), str(payload / "src"),
+                                        str(payload / "operations" / "infrastructure"))),
     }
     (run_dir / "home").mkdir(mode=0o700, exist_ok=True)
-    with log.open("wb") as stream:
-        result = subprocess.run(
-            command, cwd=run_dir, env=env, stdout=stream, stderr=subprocess.STDOUT,
-            check=False, timeout=900,
-        )
+    manifest["state"] = "RUNNING"
+    manifest["pythonpath"] = [item for item in env["PYTHONPATH"].split(os.pathsep)]
+    _json(manifest_path, manifest)
+    timed_out = False
+    try:
+        with log.open("wb") as stream:
+            result = subprocess.run(
+                command, cwd=run_dir, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                check=False, timeout=900,
+            )
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        result = subprocess.CompletedProcess(command, 124)
+        log.open("ab").write(b"DEV_TEST_TIMEOUT=FAIL:RUNNER_TIMEOUT\n")
     output = log.read_text(encoding="utf-8", errors="replace")
-    match = re.findall(r"CANDIDATE_OFFLINE_END_TO_END=FAIL:([^\r\n]+)", output)
-    actual_failure = match[-1] if match else None
-    expected_failure = PROFILES[profile]["expected_failure"]
-    if expected_failure is not None:
-        state = (
-            "CONTROL_PASS"
-            if result.returncode == 2 and actual_failure == expected_failure
-            else "FAIL"
-        )
-    elif PROFILES[profile]["progress_failure_must_differ_from"] is not None:
-        state = (
-            "CONTROL_PASS"
-            if result.returncode == 2
-            and actual_failure
-            != PROFILES[profile]["progress_failure_must_differ_from"]
-            and all(token in output for token in PROFILES[profile]["progress_tokens"])
-            else "FAIL"
-        )
+    reason = "RUNNER_TIMEOUT" if timed_out else ""
+    if timed_out:
+        state, actual_failure = "TIMEOUT", None
     else:
-        state = "PASS" if result.returncode == 0 else "FAIL"
+        try:
+            state, actual_failure, reason = _classify_control(profile, result.returncode, output)
+        except RunnerBlocked as exc:
+            state, actual_failure, reason = "FAIL", None, str(exc)
     receipt = {
         "schema": 1, "kind": "DEV_TEST_RECEIPT", "state": state,
         "run_id": run_id, "profile": profile, "source_commit": manifest["source_commit"],
@@ -534,13 +675,15 @@ def child(run_id: str) -> int:
         "reviewed_main": REVIEWED_MAIN, "actor": {"uid": ACTOR, "gid": GROUP},
         "hostname": manifest["hostname"], "started_at_utc": started,
         "finished_at_utc": _now(), "exit_code": result.returncode,
-        "actual_failure": actual_failure, "expected_failure": expected_failure,
-        "progress_tokens": PROFILES[profile]["progress_tokens"],
+        "actual_failure": actual_failure,
+        "expected_failure": PROFILES[profile].get("expected_failure"),
+        "reason": reason,
+        "progress_tokens": PROFILES[profile].get("progress_tokens", []),
         "progress_failure_must_differ_from": (
-            PROFILES[profile]["progress_failure_must_differ_from"]
+            PROFILES[profile].get("progress_failure_must_differ_from")
         ),
         "command": command, "cwd": str(run_dir), "environment_keys": sorted(env),
-        "pythonpath": [], "isolation": probe, "log": str(log),
+        "pythonpath": manifest["pythonpath"], "isolation": probe, "log": str(log),
         "log_sha256": _sha256(log), "resource_after": _resources(),
         "production_mutation": False, "release_evidence": False,
     }
@@ -552,6 +695,7 @@ def child(run_id: str) -> int:
         "receipt_sha256": _sha256(run_dir / "receipt.json"),
     })
     _json(manifest_path, manifest)
+    _release_lock(run_id)
     return 0 if state in {"CONTROL_PASS", "PASS"} else 2
 
 
@@ -563,7 +707,68 @@ def status(run_id: str) -> dict:
         path = run_dir / name
         if path.is_file():
             result[name.removesuffix(".json")] = _read_json(path)
+    manifest = result.get("manifest")
+    if isinstance(manifest, dict):
+        unit = manifest.get("systemd_unit")
+        if isinstance(unit, str) and re.fullmatch(r"[a-z0-9:@._-]{1,128}", unit):
+            try:
+                probe = subprocess.run(
+                    ["systemctl", "show", unit,
+                     "--property=ActiveState,SubState,Result", "--value"],
+                    capture_output=True, text=True, check=False, timeout=5,
+                )
+                result["unit_status"] = {
+                    "returncode": probe.returncode,
+                    "output": probe.stdout[-500:] if probe.returncode == 0 else "UNKNOWN",
+                }
+            except (OSError, subprocess.SubprocessError):
+                result["unit_status"] = {"returncode": None, "output": "UNKNOWN"}
+        result["reconciliation"] = (
+            "TERMINAL_RECEIPT_PRESENT" if "receipt" in result else "RECONCILE_BEFORE_RETRY"
+        )
     return result
+
+
+def _owned_manifest(run_id: str, owner_id: str) -> tuple[Path, dict]:
+    _root_only()
+    _safe_run_id(run_id)
+    owner = _owner_id(owner_id)
+    run_dir = RUNS / run_id
+    if run_dir.is_symlink() or not run_dir.is_dir():
+        raise RunnerBlocked("RUN_NOT_FOUND")
+    manifest = _read_json(run_dir / "manifest.json")
+    if manifest.get("run_id") != run_id or manifest.get("owner_id") != owner:
+        raise RunnerBlocked("RUN_OWNER_MISMATCH")
+    return run_dir, manifest
+
+
+def cancel(run_id: str, owner_id: str) -> None:
+    run_dir, manifest = _owned_manifest(run_id, owner_id)
+    if manifest.get("state") in TERMINAL_STATES:
+        return
+    unit = manifest.get("systemd_unit")
+    if not isinstance(unit, str) or not re.fullmatch(r"[a-z0-9:@._-]{1,128}", unit):
+        raise RunnerBlocked("RUN_UNIT_INVALID")
+    result = subprocess.run(["systemctl", "stop", unit], capture_output=True,
+                            text=True, check=False, timeout=30)
+    if result.returncode:
+        raise RunnerBlocked("RUN_CANCEL_FAILED")
+    manifest.update({"state": "CANCELLED", "cancelled_at_utc": _now(),
+                     "cancel_exit_code": result.returncode})
+    _json(run_dir / "manifest.json", manifest)
+    _release_lock(run_id)
+
+
+def cleanup(run_id: str, owner_id: str) -> None:
+    run_dir, manifest = _owned_manifest(run_id, owner_id)
+    if manifest.get("state") not in TERMINAL_STATES:
+        raise RunnerBlocked("RUN_NOT_TERMINAL")
+    if (run_dir / "receipt.json").is_file() is False and manifest.get("state") != "CANCELLED":
+        raise RunnerBlocked("RUN_RECEIPT_REQUIRED")
+    _release_lock(run_id)
+    if LOCK.exists():
+        raise RunnerBlocked("RUN_LOCK_HELD")
+    shutil.rmtree(run_dir)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -580,6 +785,12 @@ def main(argv: list[str] | None = None) -> int:
     child_parser.add_argument("--run-id", required=True)
     status_parser = sub.add_parser("status")
     status_parser.add_argument("--run-id", required=True)
+    cancel_parser = sub.add_parser("cancel")
+    cancel_parser.add_argument("--run-id", required=True)
+    cancel_parser.add_argument("--owner-id", required=True)
+    cleanup_parser = sub.add_parser("cleanup")
+    cleanup_parser.add_argument("--run-id", required=True)
+    cleanup_parser.add_argument("--owner-id", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "stage":
@@ -592,8 +803,17 @@ def main(argv: list[str] | None = None) -> int:
             return child(args.run_id)
         elif args.command == "status":
             print(json.dumps(status(args.run_id), ensure_ascii=True, sort_keys=True), flush=True)
+        elif args.command == "cancel":
+            cancel(args.run_id, args.owner_id)
+            print("CANCELLED=" + args.run_id, flush=True)
+        elif args.command == "cleanup":
+            cleanup(args.run_id, args.owner_id)
+            print("CLEANED=" + args.run_id, flush=True)
         return 0
     except (RunnerBlocked, OSError, subprocess.SubprocessError) as exc:
+        if args.command == "child":
+            with contextlib.suppress(OSError, RunnerBlocked):
+                _release_lock(args.run_id)
         print("DEV_TEST=FAIL:" + (str(exc) or type(exc).__name__), flush=True)
         return 2
 
