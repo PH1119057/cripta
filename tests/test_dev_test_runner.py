@@ -133,7 +133,9 @@ def test_candidate_commands_use_static_profile_contract() -> None:
     assert "--directed-subject" in runner._candidate_command(Path("/run/payload"), "codex002-fix")
 
 
-def test_exclusive_lock_rejects_second_writer(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_exclusive_lock_rejects_second_writer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     lock = tmp_path / "runner.lock"
     monkeypatch.setattr(runner, "LOCK", lock)
     monkeypatch.setattr(runner.os, "chown", lambda *_args: None, raising=False)
