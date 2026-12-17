@@ -31,7 +31,7 @@ if ($resolvedBase -notmatch '^[0-9a-f]{40}$' -or $mergeBase -notmatch '^[0-9a-f]
 
 $paths = @(
     "AGENTS.md", ".python-version", "pyproject.toml", "uv.lock",
-    "operations", "src", "tests", "config", "research/server"
+    "operations", "scripts/devtest_snapshot.ps1", "src", "tests", "config", "research/server"
 )
 $null = New-Item -ItemType Directory -Force -Path $OutputDirectory
 $temp = Join-Path ([System.IO.Path]::GetTempPath()) ("cripta-devtest-" + [guid]::NewGuid().ToString("N"))

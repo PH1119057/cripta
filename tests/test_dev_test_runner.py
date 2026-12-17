@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tarfile
 from pathlib import Path
 
@@ -143,6 +144,10 @@ def test_candidate_commands_use_static_profile_contract() -> None:
     assert "--directed-subject" in runner._candidate_command(
         Path("/run/payload"), "codex002-fix", "a" * 40,
     )
+    with pytest.raises(runner.RunnerBlocked, match="EMPTY_SCOPE_NOT_EXECUTABLE"):
+        runner._candidate_command(
+            Path("/run/payload"), "ruff", "a" * 40, selected_paths=[],
+        )
     pytest_command = runner._candidate_command(
         Path("/run/payload"), "pytest-targeted", "a" * 40,
         "component-registry-schema", Path("/run/one"),
@@ -184,11 +189,18 @@ def test_prior_gate_is_bound_to_current_run_evidence(
         "CANDIDATE_OFFLINE_END_TO_END=FAIL:CANDIDATE_PRIOR_RECEIPT_IDENTITY\n",
         encoding="utf-8",
     )
+    fixture = {"path": "/fixture.json", "sha256": "e" * 64}
+    tooling = {"lock_sha256": "f" * 64, "requirements": ["ruff==0.16.3"]}
+    plan = {
+        "id": runner.CONTROL_PLAN_ID, "role": "baseline", "source_commit": "a" * 40,
+    }
     receipt = {
         "state": "CONTROL_PASS", "profile": "codex002-baseline",
         "source_commit": "a" * 40, "reviewed_main": "b" * 40,
+        "candidate_commit": runner.HISTORICAL,
         "actual_failure": "CANDIDATE_PRIOR_RECEIPT_IDENTITY",
         "log": str(log), "log_sha256": runner._sha256(log),
+        "control_plan": plan,
     }
     receipt_path = prior / "receipt.json"
     receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
@@ -196,14 +208,47 @@ def test_prior_gate_is_bound_to_current_run_evidence(
         "profile": "codex002-baseline", "state": "CONTROL_PASS",
         "source_commit": "a" * 40, "reviewed_main": "b" * 40,
         "receipt_sha256": runner._sha256(receipt_path),
+        "prior_receipt_sha256": "d" * 64, "fixture": fixture, "tooling": tooling,
+        "control_plan": plan,
     }
     (prior / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     current = {
-        "prior_run_id": run_id, "source_commit": "a" * 40, "reviewed_main": "b" * 40,
+        "prior_run_id": run_id, "source_commit": "c" * 40, "reviewed_main": "b" * 40,
+        "prior_receipt_sha256": "d" * 64, "fixture": fixture, "tooling": tooling,
+        "control_plan": {
+            "id": runner.CONTROL_PLAN_ID, "role": "fix", "source_commit": "c" * 40,
+        },
     }
     assert runner._prior_gate_proven(current) is True
     receipt_path.write_text(json.dumps({**receipt, "log_sha256": "0" * 64}), encoding="utf-8")
     assert runner._prior_gate_proven(current) is False
+
+
+def test_recursive_ownership_refuses_symlink_targets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    if not hasattr(os, "chown"):
+        pytest.skip("ownership changes unavailable")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    outside = tmp_path / "outside"
+    outside.write_text("sentinel", encoding="utf-8")
+    link = tree / "link"
+    try:
+        link.symlink_to(outside)
+    except OSError:
+        pytest.skip("symlink creation unavailable")
+    monkeypatch.setattr(runner.shutil.rmtree, "avoids_symlink_attacks", True, raising=False)
+    calls: list[tuple[object, ...]] = []
+
+    def record_chown(*args: object, **kwargs: object) -> None:
+        calls.append(args + (kwargs,))
+
+    monkeypatch.setattr(runner.os, "chown", record_chown)
+    with pytest.raises(runner.RunnerBlocked, match="SYMLINK_TREE_DENIED"):
+        runner._chown_tree(tree)
+    assert os.stat(outside).st_uid >= 0
+    assert not any(str(outside) in repr(call) for call in calls)
 
 
 def test_unit_name_accepts_canonical_uppercase_run_id() -> None:

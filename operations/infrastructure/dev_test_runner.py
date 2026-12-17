@@ -63,6 +63,7 @@ UNIT_NAME = re.compile(r"^[A-Za-z0-9:@._-]{1,128}$")
 OWNER_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
 FAILURE_CODE = re.compile(r"^[A-Z][A-Z0-9_]{2,127}$")
 HISTORICAL = "9a4ab718ef4e94ca3df5cb3554744085d88c2122"
+CONTROL_PLAN_ID = "historical-candidate-progression-v2"
 PRIOR_RECEIPT = "7c975ff5050862fe8d2fa81ee978beeff9e0bf141abd05263bc315115c855692"
 SUBJECT_NAME = (
     "directed-subject-859d0b1080ba2ca8f535c2210fa405f50a28b794d286b054b4a0d295f7d03260.json"
@@ -132,7 +133,10 @@ TOOLING_PACKAGES = (
 
 MIN_DISK_FREE_BYTES = 1 * 1024 * 1024 * 1024
 MIN_MEMORY_AVAILABLE_BYTES = 256 * 1024 * 1024
-TERMINAL_STATES = {"CONTROL_PASS", "PASS", "FAIL", "CANCELLED", "LAUNCH_FAILED", "TIMEOUT"}
+TERMINAL_STATES = {
+    "CONTROL_PASS", "PASS", "FAIL", "CANCELLED", "LAUNCH_FAILED", "TIMEOUT",
+    "SKIPPED_EMPTY_SCOPE",
+}
 
 
 class RunnerBlocked(RuntimeError):
@@ -304,15 +308,15 @@ def _actor_command(command: list[str]) -> list[str]:
     return [str(RUNUSER), "-u", "cripta", "--", *command]
 
 
-def _trusted_system_python() -> Path:
+def _actor_interpreter() -> Path:
     python = Path(sys.executable).resolve()
     try:
         info = python.stat()
     except OSError as exc:
-        raise RunnerBlocked("SYSTEM_PYTHON_UNAVAILABLE") from exc
-    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+        raise RunnerBlocked("ACTOR_INTERPRETER_UNAVAILABLE") from exc
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid not in {0, ACTOR}
             or stat.S_IMODE(info.st_mode) & 0o022):
-        raise RunnerBlocked("SYSTEM_PYTHON_IDENTITY_INVALID")
+        raise RunnerBlocked("ACTOR_INTERPRETER_IDENTITY_INVALID")
     return python
 
 
@@ -358,6 +362,64 @@ def _ensure_root() -> None:
     ):
         _private_dir(path)
         os.chown(path, ACTOR, GROUP)
+
+
+def _chown_tree(path: Path, uid: int = ACTOR, gid: int = GROUP) -> None:
+    """Change only entries inside a trusted tree; never follow symlinks."""
+    if path.is_symlink() or not path.is_dir():
+        raise RunnerBlocked("OWNERSHIP_ROOT_INVALID")
+    if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
+        raise RunnerBlocked("SYMLINK_SAFE_RECURSION_UNAVAILABLE")
+    try:
+        for _dirpath, dirnames, filenames, dirfd in os.fwalk(
+            path, topdown=True, follow_symlinks=False,
+        ):
+            for name in (*dirnames, *filenames):
+                info = os.lstat(name, dir_fd=dirfd)
+                if stat.S_ISLNK(info.st_mode):
+                    raise RunnerBlocked("SYMLINK_TREE_DENIED:" + name)
+                os.chown(name, uid, gid, dir_fd=dirfd, follow_symlinks=False)
+            os.chown(".", uid, gid, dir_fd=dirfd, follow_symlinks=False)
+    except OSError as exc:
+        raise RunnerBlocked("OWNERSHIP_TREE_UPDATE_FAILED") from exc
+
+
+def _remove_tree(path: Path, allowed_root: Path) -> None:
+    """Remove a disposable directory only with fd-safe recursive removal."""
+    try:
+        relative = path.absolute().relative_to(allowed_root.absolute())
+    except ValueError as exc:
+        raise RunnerBlocked("CLEANUP_PATH_OUTSIDE_ALLOWED_TREE") from exc
+    if not relative or path.is_symlink() or not path.is_dir():
+        raise RunnerBlocked("CLEANUP_TARGET_INVALID")
+    if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
+        raise RunnerBlocked("SYMLINK_SAFE_CLEANUP_UNAVAILABLE")
+    try:
+        shutil.rmtree(path)
+    except OSError as exc:
+        raise RunnerBlocked("CLEANUP_FAILED") from exc
+
+
+def _chmod_tree(path: Path, *, root_mode: int, dir_mode: int, file_mode: int) -> None:
+    """Apply modes inside a trusted tree without following symlinks."""
+    if path.is_symlink() or not path.is_dir():
+        raise RunnerBlocked("MODE_ROOT_INVALID")
+    try:
+        for dirpath, dirnames, filenames, dirfd in os.fwalk(
+            path, topdown=True, follow_symlinks=False,
+        ):
+            os.chmod(
+                ".", root_mode if Path(dirpath) == path else dir_mode,
+                dir_fd=dirfd, follow_symlinks=False,
+            )
+            for name in (*dirnames, *filenames):
+                info = os.lstat(name, dir_fd=dirfd)
+                if stat.S_ISLNK(info.st_mode):
+                    raise RunnerBlocked("SYMLINK_TREE_DENIED:" + name)
+                mode = dir_mode if stat.S_ISDIR(info.st_mode) else file_mode
+                os.chmod(name, mode, dir_fd=dirfd, follow_symlinks=False)
+    except OSError as exc:
+        raise RunnerBlocked("MODE_TREE_UPDATE_FAILED") from exc
 
 
 def _relative_member(name: str) -> str:
@@ -443,15 +505,8 @@ def _extract_safe(archive: Path, manifest: dict, destination: Path) -> None:
     metadata = dict(manifest)
     metadata["staged_at_utc"] = _now()
     _json(destination / "snapshot.json", metadata, mode=0o444)
-    for path in destination.rglob("*"):
-        if path.is_dir():
-            os.chmod(path, 0o555 if path != destination else 0o700)
-        else:
-            os.chmod(path, 0o444)
-    os.chmod(destination, 0o555)
-    os.chown(destination, 0, 0)
-    for path in destination.rglob("*"):
-        os.chown(path, 0, 0)
+    _chmod_tree(destination, root_mode=0o555, dir_mode=0o555, file_mode=0o444)
+    _chown_tree(destination, 0, 0)
 
 
 def stage(archive_arg: str, manifest_arg: str) -> str:
@@ -476,7 +531,7 @@ def stage(archive_arg: str, manifest_arg: str) -> str:
         temporary.rename(destination)
     finally:
         if temporary.exists():
-            shutil.rmtree(temporary)
+            _remove_tree(temporary, STAGING)
     return str(destination)
 
 
@@ -497,12 +552,6 @@ def _copy_tree_without_venv(source: Path, destination: Path) -> None:
             os.chmod(target, 0o600)
         else:
             raise RunnerBlocked("FIXTURE_SOURCE_SPECIAL_FILE")
-
-
-def _chown_tree(path: Path) -> None:
-    os.chown(path, ACTOR, GROUP)
-    for child in path.rglob("*"):
-        os.chown(child, ACTOR, GROUP)
 
 
 def prepare_fixture() -> str:
@@ -569,10 +618,10 @@ def _candidate_python() -> Path:
 def boundary_check() -> dict[str, object]:
     """Prove the privileged boundary without launching a test profile."""
     _root_only()
-    system_python = _trusted_system_python()
+    actor_interpreter = _actor_interpreter()
     actor_probe = subprocess.run(
         _actor_command([
-            str(system_python), "-c",
+            str(actor_interpreter), "-c",
             "import os; print(f'{os.geteuid()}:{os.getegid()}')",
         ]), capture_output=True, text=True, check=False, timeout=30,
     )
@@ -596,7 +645,7 @@ def boundary_check() -> dict[str, object]:
             raise RunnerBlocked("TOOLING_VENV_IDENTITY_INVALID")
         tooling_identity = {"uid": tooling_info.st_uid, "gid": tooling_info.st_gid}
     return {
-        "trusted_system_python": str(system_python),
+        "actor_interpreter": str(actor_interpreter),
         "runuser": str(RUNUSER),
         "actor_probe": actor_probe.stdout.strip(),
         "candidate_python": str(candidate),
@@ -623,18 +672,40 @@ def _prior_gate_proven(manifest: dict) -> bool:
         return False
     if prior_dir.is_symlink() or receipt_path.is_symlink():
         return False
+    prior_plan = prior_manifest.get("control_plan")
+    current_plan = manifest.get("control_plan")
+    if (
+        not isinstance(prior_plan, dict) or not isinstance(current_plan, dict)
+        or prior_plan.get("id") != CONTROL_PLAN_ID
+        or current_plan.get("id") != CONTROL_PLAN_ID
+        or prior_plan.get("role") != "baseline"
+        or current_plan.get("role") != "fix"
+        or prior_plan.get("source_commit") != prior_manifest.get("source_commit")
+        or current_plan.get("source_commit") != manifest.get("source_commit")
+        or prior_manifest.get("source_commit") == manifest.get("source_commit")
+    ):
+        return False
     if (prior_manifest.get("profile") != "codex002-baseline"
             or prior_manifest.get("state") != "CONTROL_PASS"
-            or prior_manifest.get("source_commit") != manifest.get("source_commit")
             or prior_manifest.get("reviewed_main") != manifest.get("reviewed_main")
             or prior_manifest.get("receipt_sha256") != _sha256(receipt_path)):
         return False
     if (receipt.get("state") != "CONTROL_PASS"
             or receipt.get("profile") != "codex002-baseline"
-            or receipt.get("source_commit") != manifest.get("source_commit")
+            or receipt.get("source_commit") != prior_manifest.get("source_commit")
             or receipt.get("reviewed_main") != manifest.get("reviewed_main")
-            or receipt.get("actual_failure") != "CANDIDATE_PRIOR_RECEIPT_IDENTITY"):
+            or receipt.get("actual_failure") != "CANDIDATE_PRIOR_RECEIPT_IDENTITY"
+            or receipt.get("control_plan") != prior_plan):
         return False
+    for key in ("candidate_commit", "reviewed_main", "prior_receipt_sha256", "fixture", "tooling"):
+        if key == "candidate_commit":
+            if receipt.get(key) != HISTORICAL:
+                return False
+        elif key == "reviewed_main" or key == "prior_receipt_sha256":
+            if prior_manifest.get(key) != manifest.get(key):
+                return False
+        elif prior_manifest.get(key) != manifest.get(key):
+            return False
     log_value = receipt.get("log")
     if not isinstance(log_value, str):
         return False
@@ -801,11 +872,11 @@ def _prepare_tooling(payload: Path) -> dict:
             return identity
     temporary = ROOT / ("tooling-venv.tmp-" + uuid4().hex[:10])
     if temporary.exists():
-        shutil.rmtree(temporary)
+        _remove_tree(temporary, ROOT)
     try:
         result = subprocess.run(
             _actor_command([
-                str(_trusted_system_python()), "-m", "venv", "--copies", str(temporary),
+                str(_actor_interpreter()), "-m", "venv", "--copies", str(temporary),
             ]),
             capture_output=True, text=True, check=False, timeout=120,
         )
@@ -822,7 +893,7 @@ def _prepare_tooling(payload: Path) -> dict:
         if result.returncode:
             raise RunnerBlocked("TOOLING_DEPENDENCY_INSTALL_FAILED")
         if TOOLING_VENV.exists():
-            shutil.rmtree(TOOLING_VENV)
+            _remove_tree(TOOLING_VENV, ROOT)
         temporary.rename(TOOLING_VENV)
         identity = _tooling_identity(requirements)
         identity["lock_sha256"] = lock_sha
@@ -832,7 +903,7 @@ def _prepare_tooling(payload: Path) -> dict:
         return identity
     finally:
         if temporary.exists():
-            shutil.rmtree(temporary)
+            _remove_tree(temporary, ROOT)
 
 
 def _target_paths(target: str | None) -> list[str]:
@@ -961,7 +1032,7 @@ def launch(
     _acquire_lock(run_id, owner)
     try:
         resources = _resource_gate()
-        prepare_fixture()
+        fixture_path = Path(prepare_fixture())
         tooling = _prepare_tooling(staged / "payload")
         if PROFILES[profile]["kind"] == "pg16":
             _candidate_python()
@@ -969,15 +1040,11 @@ def launch(
         (run_dir / "payload").mkdir(mode=0o700)
         (run_dir / "tmp").mkdir(mode=0o700)
         shutil.copytree(staged / "payload", run_dir / "payload", dirs_exist_ok=True)
-        for path in (run_dir / "payload").rglob("*"):
-            if path.is_dir():
-                os.chmod(path, 0o555)
-            else:
-                os.chmod(path, 0o444)
+        _chmod_tree(run_dir / "payload", root_mode=0o700, dir_mode=0o555, file_mode=0o444)
     except BaseException:
         _release_lock(run_id)
         if run_dir.exists():
-            shutil.rmtree(run_dir)
+            _remove_tree(run_dir, RUNS)
         raise
     manifest = {
         "schema": 1, "kind": "DEV_TEST", "state": "LAUNCHING",
@@ -989,6 +1056,18 @@ def launch(
         "target": target, "target_paths": _target_paths(target) if target else [],
         "selected_paths": selected_paths,
         "prior_run_id": prior_run_id,
+        "fixture": {
+            "path": str(fixture_path / "fixture.json"),
+            "sha256": _sha256(fixture_path / "fixture.json"),
+        },
+        "control_plan": (
+            {
+                "id": CONTROL_PLAN_ID,
+                "role": "baseline" if profile == "codex002-baseline" else "fix",
+                "source_commit": snapshot,
+            }
+            if profile in {"codex002-baseline", "codex002-fix"} else None
+        ),
         "systemd_unit": unit,
         "resource_before": resources, "paths": {
             "run": str(run_dir), "payload": str(run_dir / "payload"),
@@ -1048,7 +1127,7 @@ def _candidate_command(
         if profile in {"ruff", "mypy"}:
             paths = selected_paths or []
             if not paths:
-                return [str(TOOLING_VENV / "bin/python"), "-c", "print('NEW_DIAGNOSTICS=0')"]
+                raise RunnerBlocked("EMPTY_SCOPE_NOT_EXECUTABLE")
             command.extend(paths)
         if run_dir is not None and "pytest" in command:
             command.extend(("-o", "cache_dir=" + str(run_dir / "cache" / "pytest")))
@@ -1107,6 +1186,7 @@ def child(run_id: str) -> int:
                 "command": [], "cwd": str(payload), "environment_keys": [],
                 "pythonpath": [], "isolation": probe, "log": str(log),
                 "prior_run_id": manifest.get("prior_run_id"), "prior_gate_proven": False,
+                "control_plan": manifest.get("control_plan"),
                 "tooling": manifest.get("tooling"), "resource_before": manifest["resource_before"],
                 "log_sha256": _sha256(log), "resource_after": _resources(),
                 "production_mutation": False, "release_evidence": False,
@@ -1119,6 +1199,33 @@ def child(run_id: str) -> int:
             _json(manifest_path, manifest)
             _release_lock(run_id)
             return 2
+    if profile in {"ruff", "mypy"} and not selected_paths:
+        log.write_text("DEV_TEST=SKIPPED_EMPTY_SCOPE\n", encoding="utf-8")
+        receipt = {
+            "schema": 1, "kind": "DEV_TEST_RECEIPT", "state": "SKIPPED_EMPTY_SCOPE",
+            "run_id": run_id, "profile": profile,
+            "source_commit": manifest["source_commit"], "source_tree": manifest["source_tree"],
+            "candidate_commit": HISTORICAL, "reviewed_main": manifest["reviewed_main"],
+            "actor": {"uid": ACTOR, "gid": GROUP}, "hostname": manifest["hostname"],
+            "started_at_utc": started, "finished_at_utc": _now(), "exit_code": None,
+            "actual_failure": None, "expected_failure": None,
+            "reason": "NO_VALIDATED_CHANGED_PYTHON_SCOPE", "progress_failure": None,
+            "prior_run_id": manifest.get("prior_run_id"), "prior_gate_proven": prior_gate_proven,
+            "control_plan": manifest.get("control_plan"),
+            "command": [], "cwd": str(payload), "environment_keys": [], "pythonpath": [],
+            "isolation": probe, "log": str(log), "tooling": manifest.get("tooling"),
+            "resource_before": manifest["resource_before"], "log_sha256": _sha256(log),
+            "resource_after": _resources(), "production_mutation": False,
+            "release_evidence": False,
+        }
+        _json(run_dir / "receipt.json", receipt)
+        manifest.update({
+            "state": "SKIPPED_EMPTY_SCOPE", "finished_at_utc": receipt["finished_at_utc"],
+            "exit_code": None, "receipt_sha256": _sha256(run_dir / "receipt.json"),
+        })
+        _json(manifest_path, manifest)
+        _release_lock(run_id)
+        return 3
     command = _candidate_command(
         payload, profile, reviewed_main, target, run_dir, selected_paths,
     )
@@ -1180,6 +1287,7 @@ def child(run_id: str) -> int:
         "progress_failure": PROFILES[profile].get("progress_failure"),
         "prior_run_id": manifest.get("prior_run_id"),
         "prior_gate_proven": prior_gate_proven,
+        "control_plan": manifest.get("control_plan"),
         "command": command, "cwd": str(payload), "environment_keys": sorted(env),
         "pythonpath": manifest["pythonpath"], "isolation": probe, "log": str(log),
         "tooling": manifest.get("tooling"), "resource_before": manifest["resource_before"],
@@ -1301,7 +1409,7 @@ def cleanup(run_id: str, owner_id: str) -> None:
     _release_lock(run_id)
     if LOCK.exists():
         raise RunnerBlocked("RUN_LOCK_HELD")
-    shutil.rmtree(run_dir)
+    _remove_tree(run_dir, RUNS)
 
 
 def main(argv: list[str] | None = None) -> int:
