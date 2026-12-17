@@ -230,7 +230,7 @@
             "current_identity",
             "object_owners",
             "schema_grants",
-            "component_registry_state"
+            "component_registry_state", "entry_registry_reader_state"
           ]
         }
       },

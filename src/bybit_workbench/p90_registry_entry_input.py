@@ -41,6 +41,8 @@ _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _DIGEST = re.compile(r"[0-9a-f]{64}\Z")
 _ENTRY = "operations/connectivity/universal_entry_consumer.py"
 _CREDENTIAL = "registry-reader-password"
+# Versioned candidate unit delivery contract (no secret provisioning).
+ENTRY_READER_CREDENTIAL_DELIVERY = "SYSTEMD_ENCRYPTED_ROLE_V1"
 _MAX_SELECTION_AGE = 5.0
 
 
@@ -116,6 +118,28 @@ def service_password(unit: str, role: str) -> str:
         },
     }
     _need(unit in allowed.get(role, set()), "SECRET_ROLE")
+    return _read_unit_password(unit)
+
+
+def preflight_password(component: str, role: str) -> str:
+    """Only a fixed controller-owned transient probe may read its own credential.
+
+    This does not broaden service_password or permit an arbitrary unit, role,
+    file or caller-provided secret. The exact cgroup is checked by the same
+    reader as the actual service.
+    """
+    expected = {
+        "ENTRY_MAIN": ("cripta-entry-registry-preflight-main.service",
+                       "cripta_registry_entry_main"),
+        "ENTRY_SUB": ("cripta-entry-registry-preflight-sub.service",
+                      "cripta_registry_entry_sub"),
+    }.get(component)
+    _need(expected is not None and expected[1] == role, "SECRET_PREFLIGHT_ROLE")
+    assert expected is not None
+    return _read_unit_password(expected[0])
+
+
+def _read_unit_password(unit: str) -> str:
     directory = Path("/run/credentials") / unit
     _need(os.environ.get("CREDENTIALS_DIRECTORY") == str(directory), "SECRET_SCOPE")
     cgroup = Path("/proc/self/cgroup").read_text()

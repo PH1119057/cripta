@@ -84,6 +84,65 @@ WHERE table_schema IN ('component_registry', 'runtime')
 ORDER BY table_schema, table_name, grantee, privilege_type
 LIMIT 2000;
 """,
+        "entry_registry_reader_state": """
+WITH expected(component_id, role_name) AS (
+    VALUES ('ENTRY_MAIN', 'cripta_registry_entry_main'),
+           ('ENTRY_SUB', 'cripta_registry_entry_sub')
+)
+SELECT current_user AS db_current_user,
+       session_user AS db_session_user,
+       current_setting('transaction_read_only') AS transaction_read_only,
+       e.component_id,
+       (r.oid IS NOT NULL) AS role_exists,
+       coalesce(r.rolcanlogin, false) AS login_enabled,
+       coalesce(r.rolvaliduntil IS NULL OR r.rolvaliduntil > CURRENT_TIMESTAMP,
+                false) AND r.oid IS NOT NULL AS login_not_expired,
+       coalesce(r.rolpassword LIKE 'SCRAM-SHA-256$%', false) AS scram_verifier_present,
+       coalesce(r.rolinherit AND NOT (
+           r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR
+           r.rolreplication OR r.rolbypassrls
+       ), false) AS least_privilege_role,
+       coalesce(NOT g.rolcanlogin AND NOT (
+           g.rolsuper OR g.rolcreaterole OR g.rolcreatedb OR
+           g.rolreplication OR g.rolbypassrls OR g.rolinherit
+       ), false) AS reader_group_safe,
+       EXISTS (
+           SELECT 1 FROM pg_auth_members m
+           WHERE m.member = r.oid AND m.roleid = g.oid
+             AND m.inherit_option AND NOT m.set_option AND NOT m.admin_option
+       ) AND (SELECT count(*) FROM pg_auth_members m WHERE m.member = r.oid) = 1
+         AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.roleid = r.oid)
+         AND NOT EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = g.oid)
+         AS membership_exact,
+       EXISTS (
+           SELECT 1 FROM component_registry.runtime_reader_binding b
+           WHERE b.reader_role = r.oid AND b.reader_name::text = e.role_name
+             AND b.component_id = e.component_id
+       ) AND (
+           SELECT count(*) FROM component_registry.runtime_reader_binding b
+           WHERE b.component_id = e.component_id OR b.reader_name::text = e.role_name
+       ) = 1 AS binding_exact,
+       coalesce(has_schema_privilege(r.oid, 'component_registry', 'USAGE')
+           AND NOT has_schema_privilege(r.oid, 'component_registry', 'CREATE')
+           AND has_table_privilege(r.oid, 'component_registry.runtime_selected_member', 'SELECT'),
+           false) AS selected_view_readable,
+       r.oid IS NOT NULL AND NOT EXISTS (
+           SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE n.nspname = 'component_registry' AND c.relkind IN ('r', 'v')
+             AND (
+                 has_table_privilege(r.oid, c.oid, 'INSERT,UPDATE,DELETE,TRUNCATE')
+                 OR has_any_column_privilege(r.oid, c.oid, 'INSERT,UPDATE')
+                 OR (c.relname <> 'runtime_selected_member' AND (
+                     has_table_privilege(r.oid, c.oid, 'SELECT')
+                     OR has_any_column_privilege(r.oid, c.oid, 'SELECT')
+                 ))
+             )
+       ) AS registry_scope_only
+FROM expected e
+LEFT JOIN pg_authid r ON r.rolname::text = e.role_name
+LEFT JOIN pg_roles g ON g.rolname = 'cripta_component_registry_reader'
+ORDER BY e.component_id;
+""",
         "component_registry_state": """
 SELECT current_user AS db_current_user,
        count(*)::bigint AS deployment_generation_count

@@ -30,6 +30,7 @@ def test_runtime_and_admin_routes_are_actor_specific() -> None:
     }
     assert set(MODULE.QUERIES["admin"]) == {
         "component_registry_state",
+        "entry_registry_reader_state",
         "current_identity",
         "object_owners",
         "schema_grants",
@@ -202,3 +203,19 @@ def test_wrapper_has_no_actor_switch_or_shell_execution() -> None:
     body = SCRIPT.read_text(encoding="utf-8")
     for forbidden in ("shell=True", "sudo ", "runuser", "setuid", "-c *"):
         assert forbidden not in body
+
+
+def test_entry_registry_reader_state_is_fixed_metadata_only() -> None:
+    assert "entry_registry_reader_state" not in MODULE.QUERIES["runtime"]
+    sql = MODULE.build_command("admin", "entry_registry_reader_state")[-1]
+    assert "BEGIN TRANSACTION READ ONLY" in sql
+    assert "('ENTRY_MAIN', 'cripta_registry_entry_main')" in sql
+    assert "('ENTRY_SUB', 'cripta_registry_entry_sub')" in sql
+    assert "r.rolpassword LIKE 'SCRAM-SHA-256$%'" in sql
+    assert "AS scram_verifier_present" in sql
+    assert "r.rolpassword," not in sql
+    assert "runtime_reader_binding" in sql
+    assert "has_any_column_privilege" in sql
+    assert "has_table_privilege" in sql
+    for forbidden in ("ALTER ROLE", "CREATE ROLE", "GRANT ", "REVOKE ", "SET ROLE"):
+        assert forbidden not in sql.upper()

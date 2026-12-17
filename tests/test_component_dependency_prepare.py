@@ -103,7 +103,10 @@ def test_input_file_permissions_and_link_boundary(tmp_path):
     p = tmp_path / "archive.deb"
     p.write_bytes(b"package")
     p.chmod(0o664)
-    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    fd = os.open(
+        tmp_path,
+        os.O_RDONLY | os.O_DIRECTORY,
+    )
     try:
         with pytest.raises(RuntimeError, match="INPUT_OWNER_MODE"):
             stage._owned_file(fd, p.name, os.geteuid(), 100)
@@ -120,7 +123,8 @@ def test_input_file_permissions_and_link_boundary(tmp_path):
 
 def test_current_request_and_exact_reviewed_manifest():
     root = Path(__file__).resolve().parents[1]
-    plan = stage.parse_request(b'''{
+    plan = stage.parse_request(
+        b'''{
   "schema_version": 5,
   "operation": "PREPARE_DEPENDENCY_BUNDLE",
   "manifest_sha256": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
@@ -129,7 +133,8 @@ def test_current_request_and_exact_reviewed_manifest():
   "candidate_receipt_sha256": "15bc4b1e72ebb67fe4481de3c98d7b1c7189fe77088d785d4ff77bc14b99b144",
   "candidate_source_commit": "b422c2121de4f243f76ee564682f0a229216cb72"
 }
-''')
+'''
+    )
     manifest = (root / stage._MANIFEST).read_bytes()
     recipe = (root / stage._RECIPE).read_bytes()
     files = stage.dep._records(manifest, plan["manifest_sha256"])
@@ -2999,7 +3004,8 @@ def test_common_ordinary_successor_supports_first_and_repeated_closure(component
 
 
 @pytest.mark.parametrize("component", ["ENTRY_MAIN", "ENTRY_SUB"])
-def test_entry_successor_uses_full_independent_archive_and_commit_marker(component):
+@pytest.mark.parametrize("directed", [False, True])
+def test_entry_successor_uses_full_independent_archive_and_commit_marker(component, directed):
     import io
     import tarfile
 
@@ -3013,6 +3019,8 @@ def test_entry_successor_uses_full_independent_archive_and_commit_marker(compone
              "src/bybit_workbench/old.py": b"old"}
     target = {"src/bybit_workbench/__init__.py": b"",
               "src/bybit_workbench/new.py": b"new"}
+    if directed:
+        target[stage._ENTRY_READER_SOURCE] = stage._ENTRY_READER_DELIVERY + b"\n"
     again = {**target, "src/bybit_workbench/new.py": b"newer"}
     trees = {baseline: prior, first: target, second: again}
 
@@ -3064,15 +3072,24 @@ def test_entry_successor_uses_full_independent_archive_and_commit_marker(compone
     assert root == old_root.parent / first
     assert set(files) == {*target, owner.entry, "COMPONENT_MANIFEST.json", "INSTALLED_COMMIT"}
     assert files["INSTALLED_COMMIT"] == (first + "\n").encode()
-    assert json.loads(files["COMPONENT_MANIFEST.json"])["changed_sources"] == [
-        "src/bybit_workbench/new.py", "src/bybit_workbench/old.py",
-    ]
+    changed = ["src/bybit_workbench/new.py", "src/bybit_workbench/old.py"]
+    if directed:
+        changed.append(stage._ENTRY_READER_SOURCE)
+    assert json.loads(files["COMPONENT_MANIFEST.json"])["changed_sources"] == sorted(changed)
+    assert selected.entry_reader_delivery is directed
+    assert (b"LoadCredentialEncrypted=" in unit) is directed
     assert b"CRIPTA_RELEASE_COMMIT=" + first.encode() in unit
     assert (b"BindsTo=cripta-private-runtime@%i.service" in unit) == (component == "ENTRY_SUB")
     _, new_root, new_files, new_unit = plan(first, second, files["COMPONENT_MANIFEST.json"], unit)
     assert new_root == old_root.parent / second
     assert new_files["INSTALLED_COMMIT"] == (second + "\n").encode()
     assert b"CRIPTA_RELEASE_COMMIT=" + second.encode() in new_unit
+    assert (b"LoadCredentialEncrypted=" in new_unit) is directed
+    if directed:
+        trees[second] = {k: v for k, v in again.items() if k != stage._ENTRY_READER_SOURCE}
+        with pytest.raises(RuntimeError, match="SUCCESSOR_ENTRY_READER_DELIVERY_REMOVED"):
+            plan(first, second, files["COMPONENT_MANIFEST.json"], unit)
+        trees[second] = again
     trees[first] = {**target, "src/bybit_workbench/foreign.py": b"unexpected"}
     with pytest.raises(RuntimeError, match="SUCCESSOR_PRIOR_MANIFEST"):
         plan(first, second, files["COMPONENT_MANIFEST.json"], unit)
@@ -5619,3 +5636,95 @@ def test_job_owner_vocabulary_matches_existing_registered_physical_scope():
     scope = stage.registered_component_scope()
     assert frozenset(scope) == REGISTERED_COMPONENTS
     assert len(scope) == 23 and sum(len(units) for _, units in scope.values()) == 24
+
+
+@pytest.mark.parametrize("component", ["ENTRY_MAIN", "ENTRY_SUB"])
+def test_entry_reader_unit_uses_only_exact_component_delivery(component):
+    from dataclasses import replace
+
+    owner = stage._TRADING_ENTRY_OWNERS[component]
+    template = (Path(__file__).resolve().parents[1] / owner.prior_fixture).read_bytes()
+    root = stage._COMPONENTS / owner.root_name / "releases" / ("a" * 40)
+    dep = stage._COMPONENTS / "dependencies" / ("b" * 64)
+    old = stage.owner_binding(owner, template, root, dep)
+    assert b"LoadCredential" not in old
+    selected = replace(owner, local_sources=(
+        "src/bybit_workbench/__init__.py", stage._ENTRY_READER_SOURCE,
+    ), entry_reader_delivery=True)
+    unit = stage.owner_binding(selected, template, root, dep)
+    directive = (
+        "LoadCredentialEncrypted=registry-reader-password:"
+        + stage._ENTRY_READER_CREDENTIAL_PATHS[component] + "\n"
+    ).encode()
+    assert unit.count(directive) == 1
+    assert unit.replace(directive, b"") == old
+    other = "ENTRY_MAIN" if component == "ENTRY_SUB" else "ENTRY_SUB"
+    assert stage._ENTRY_READER_ROLES[other].encode() not in unit
+    assert stage._file_successor_owner_matches(selected)
+    with pytest.raises(RuntimeError, match="ENTRY_READER_UNIT_CREDENTIAL_DRIFT"):
+        stage._entry_reader_unit(selected, old.replace(
+            b"[Service]\n", b"[Service]\nLoadCredential=foreign:/tmp/foreign\n",
+        ))
+    with pytest.raises(RuntimeError, match="ENTRY_READER_UNIT_SCOPE"):
+        stage._entry_reader_unit(
+            replace(selected, unit=stage._TRADING_ENTRY_OWNERS[other].unit), old,
+        )
+    with pytest.raises(RuntimeError, match="ENTRY_READER_UNIT_SCOPE"):
+        stage._entry_reader_unit(replace(selected, local_sources=()), old)
+
+
+@pytest.mark.parametrize("component", ["ENTRY_MAIN", "ENTRY_SUB"])
+@pytest.mark.parametrize("outcome", ["pass", "nonzero", "wrong_output", "timeout", "wrong_scope"])
+def test_entry_registry_preflight_fails_closed_before_switch(monkeypatch, component, outcome):
+    calls = []
+    prior = {
+        "component_id": component, "release_id": "artifact-" + "a" * 64,
+        "source_commit": "a" * 40, "artifact_digest": "a" * 64,
+        "dependency_closure_digest": "d" * 64,
+    }
+    candidate = {**prior, "source_commit": "b" * 40,
+                 "artifact_digest": "b" * 64, "release_id": "artifact-" + "b" * 64}
+    if outcome == "wrong_scope":
+        candidate["component_id"] = "GATEWAY"
+
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired(command[0], 35)
+        return SimpleNamespace(
+            returncode=1 if outcome == "nonzero" else 0,
+            stdout=(b"unexpected\n" if outcome == "wrong_output"
+                    else b"ENTRY_REGISTRY_AUTH_PREFLIGHT=PASS\n"),
+            stderr=b"must not propagate diagnostics",
+        )
+
+    monkeypatch.setattr(stage.subprocess, "run", run)
+    args = dict(candidate=candidate, prior=prior, generation_id="lineage-test")
+    if outcome == "pass":
+        stage._entry_registry_preflight(**args)
+    else:
+        with pytest.raises(RuntimeError) as exc:
+            stage._entry_registry_preflight(**args)
+        assert "must not propagate" not in str(exc.value)
+    if outcome == "wrong_scope":
+        assert not calls
+        return
+    assert len(calls) == 1
+    command, kwargs = calls[0]
+    assert command[0] == "/usr/bin/systemd-run"
+    assert (
+        "--unit=cripta-entry-registry-preflight-"
+        + component.removeprefix("ENTRY_").lower()
+        in command
+    )
+    assert "--property=User=cripta" in command
+    assert "--property=RestrictAddressFamilies=AF_UNIX" in command
+    assert (
+        "--property=LoadCredentialEncrypted=registry-reader-password:"
+        + stage._ENTRY_READER_CREDENTIAL_PATHS[component]
+        in command
+    )
+    assert kwargs["timeout"] == 35 and kwargs["capture_output"] is True
+    assert set(kwargs["env"]) == {"PATH", "LANG"}
+    assert json.loads(command[-1]) == args
+    assert not any(arg in ("stop", "restart", "daemon-reload") for arg in command)

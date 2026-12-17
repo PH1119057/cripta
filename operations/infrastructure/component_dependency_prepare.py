@@ -311,6 +311,7 @@ class BindingOwner:
     prior_readonly: bool = False
     prior_pythonpath_exact: str | None = None
     entry_imports: bool = False
+    entry_reader_delivery: bool = False
 
     def python_at(self, root: Path) -> Path:
         return root / self.legacy_python
@@ -811,6 +812,16 @@ _TRADING_SUB = "ta-853ac5fcd58185697396d33cd57459fa"
 _TRADING_MAIN = "ta-2122c81ecff14f3b85b102db605212f7"
 _TRADING_ENTRY = "operations/connectivity/universal_entry_consumer.py"
 _TRADING_PRIVATE = "operations/connectivity/private_runtime.py"
+_ENTRY_READER_SOURCE = "src/bybit_workbench/p90_registry_entry_input.py"
+_ENTRY_READER_DELIVERY = b'ENTRY_READER_CREDENTIAL_DELIVERY = "SYSTEMD_ENCRYPTED_ROLE_V1"'
+_ENTRY_READER_ROLES = {
+    "ENTRY_MAIN": "cripta_registry_entry_main",
+    "ENTRY_SUB": "cripta_registry_entry_sub",
+}
+_ENTRY_READER_CREDENTIAL_PATHS = {
+    "ENTRY_MAIN": "/etc/cripta/credentials/registry-entry-main.cred",
+    "ENTRY_SUB": "/etc/cripta/credentials/registry-entry-sub.cred",
+}
 _TRADING_ENTRY_OWNERS = {
     "ENTRY_MAIN": BindingOwner(
         "ENTRY_MAIN", "cripta-universal-entry-consumer.service", "entry_main",
@@ -990,10 +1001,11 @@ def owner_binding(owner: BindingOwner, old: bytes, root: Path, dependency: Path)
     if owner.component in _TRADING_ENTRY_OWNERS:
         _need(root == _COMPONENTS / owner.root_name / "releases" / root.name,
               "BIND_ENTRY_ROOT")
-        return trading_dependency_binding(
+        binding = trading_dependency_binding(
             component="ENTRY", unit=owner.unit, sub=_TRADING_SUB, prior=old,
             source_commit=root.name, dependency_digest=dependency.name,
         )
+        return _entry_reader_unit(owner, binding)
     suffix = (" " + " ".join(owner.argv)) if owner.argv else ""
     current = owner.legacy_root / "current"
     prior = (f"ExecStart={owner.python_at(current)} {current / owner.entry}"
@@ -1029,6 +1041,121 @@ def owner_binding(owner: BindingOwner, old: bytes, root: Path, dependency: Path)
         + str(root / owner.script_name) + suffix + "\n"
     ).encode("ascii")
     return old.replace(prior, new, 1)
+
+
+def _entry_reader_unit(owner: BindingOwner, binding: bytes) -> bytes:
+    """Render the proposed unit contract without reading or provisioning secrets.
+
+    Approved credential delivery and actual SCRAM authentication are
+    separate prerequisites. Historical artifacts retain exact unit bytes.
+    """
+    if not owner.entry_reader_delivery:
+        return binding
+    _need(owner.component in _ENTRY_READER_ROLES
+          and owner.unit == _TRADING_ENTRY_OWNERS[owner.component].unit
+          and _ENTRY_READER_SOURCE in owner.local_sources, "ENTRY_READER_UNIT_SCOPE")
+    _need(binding.count(b"[Service]\n") == 1 and not re.search(
+        rb"(?m)^\s*(?:LoadCredential(?:Encrypted)?|SetCredential(?:Encrypted)?|ImportCredential)\s*=",
+        binding,
+    ), "ENTRY_READER_UNIT_CREDENTIAL_DRIFT")
+    line = ("LoadCredentialEncrypted=registry-reader-password:"
+            + _ENTRY_READER_CREDENTIAL_PATHS[owner.component] + "\n").encode("ascii")
+    return binding.replace(b"[Service]\n", b"[Service]\n" + line, 1)
+
+
+def _entry_registry_preflight(
+    *, candidate: dict[str, str], prior: dict[str, str], generation_id: str,
+) -> None:
+    """Prove actual scoped SCRAM and candidate identity before the registry fence.
+
+    The same named encrypted credential delivery is exercised in a fixed
+    disposable unit. No secret is passed through argv, stdout or controller
+    environment. No baseline writes, service switch or activation authority.
+    """
+    fields = {"component_id", "release_id", "source_commit", "artifact_digest",
+              "dependency_closure_digest"}
+    _need(set(candidate) == set(prior) == fields
+          and candidate["component_id"] == prior["component_id"]
+          and candidate["component_id"] in _ENTRY_READER_ROLES
+          and candidate["dependency_closure_digest"] == prior["dependency_closure_digest"]
+          and candidate["source_commit"] != prior["source_commit"]
+          and isinstance(generation_id, str)
+          and re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", generation_id) is not None,
+          "ENTRY_PREFLIGHT_SCOPE")
+    for release in (prior, candidate):
+        _need(re.fullmatch(r"[a-f0-9]{40}", release["source_commit"]) is not None
+              and all(re.fullmatch(r"[a-f0-9]{64}", release[key]) is not None
+                      for key in ("artifact_digest", "dependency_closure_digest")),
+              "ENTRY_PREFLIGHT_IDENTITY")
+    component = candidate["component_id"]
+    owner = _TRADING_ENTRY_OWNERS[component]
+    root = _COMPONENTS / owner.root_name / "releases" / candidate["source_commit"]
+    dependency = _COMPONENTS / "dependencies" / candidate["dependency_closure_digest"]
+    unit = "cripta-entry-registry-preflight-" + component.removeprefix("ENTRY_").lower()
+    payload = dep.canonical({"candidate": candidate, "prior": prior,
+                             "generation_id": generation_id}).decode("ascii")
+    # Read only the *current* selected member via the actual independently
+    # authenticated role. A candidate cannot read a future selection as if
+    # it were already active. Endpoint rehearsal is a separate required gate.
+    program = """
+import grp,json,sys
+from pathlib import Path
+import psycopg
+from bybit_workbench.component_compatibility_registry import ComponentRelease, ResolutionState
+from bybit_workbench.component_registry_runtime import RuntimeReceiptReader
+from bybit_workbench.p90_component_contracts import declared_requirements
+from bybit_workbench.p90_registry_entry_input import (
+    ENTRY_READER_CREDENTIAL_DELIVERY, loaded_entry_release, preflight_password,
+)
+req=json.loads(sys.argv[1])
+candidate=ComponentRelease(**req['candidate'])
+prior=ComponentRelease(**req['prior'])
+component=candidate.component_id
+gid=grp.getgrnam('cripta').gr_gid
+if ENTRY_READER_CREDENTIAL_DELIVERY!='SYSTEMD_ENCRYPTED_ROLE_V1':
+    raise RuntimeError('ENTRY_PREFLIGHT_DELIVERY')
+loaded=loaded_entry_release(component,Path.cwd()/'operations/connectivity/universal_entry_consumer.py',gid=gid)
+if loaded!=candidate:
+    raise RuntimeError('ENTRY_PREFLIGHT_LOADED')
+reader=RuntimeReceiptReader.production(reader_gid=gid)
+selected=reader.read_authenticated_local(prior,approved_password=lambda role:preflight_password(component,role))
+if (selected.release!=prior or not selected.database_verified
+        or selected.control_plane!='VERIFIED_DB_SELECTION'
+        or selected.receipt().get('generation_id')!=req['generation_id']):
+    raise RuntimeError('ENTRY_PREFLIGHT_SELECTION')
+requirements=declared_requirements(prior)
+if len(requirements)!=2 or any(
+    (decision:=selected.resolve(required)).state!=ResolutionState.COMPATIBLE
+    or decision.provider is None or decision.generation_id!=req['generation_id']
+    for required in requirements
+):
+    raise RuntimeError('ENTRY_PREFLIGHT_INPUT')
+reader.assert_current(selected)
+print('ENTRY_REGISTRY_AUTH_PREFLIGHT=PASS')
+"""
+    command = [
+        "/usr/bin/systemd-run", "--wait", "--pipe", "--collect", "--quiet",
+        "--unit=" + unit, "--property=Type=oneshot",
+        "--property=User=cripta", "--property=Group=cripta",
+        "--property=WorkingDirectory=" + str(root),
+        "--property=NoNewPrivileges=yes", "--property=ProtectSystem=strict",
+        "--property=ProtectHome=yes", "--property=PrivateTmp=yes",
+        "--property=RestrictAddressFamilies=AF_UNIX", "--property=TimeoutStartSec=25",
+        "--property=LoadCredentialEncrypted=registry-reader-password:"
+        + _ENTRY_READER_CREDENTIAL_PATHS[component],
+        "/usr/bin/env", "CRIPTA_RELEASE_COMMIT=" + candidate["source_commit"],
+        "PYTHONPATH=" + str(root / "src") + ":" + str(dependency / "usr/lib/python3.12/site-packages"),
+        str(dependency / dep._LAUNCHER), "-B", "-S", "-P", "-c", program, payload,
+    ]
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=35, check=False,
+                                env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+    except (OSError, subprocess.TimeoutExpired):
+        raise RuntimeError("ENTRY_REGISTRY_AUTH_PREFLIGHT_UNVERIFIED") from None
+    # Never echo child stderr, credential content or driver diagnostics.
+    _need(result.returncode == 0
+          and result.stdout == b"ENTRY_REGISTRY_AUTH_PREFLIGHT=PASS\n",
+          "ENTRY_REGISTRY_AUTH_PREFLIGHT_UNVERIFIED")
 
 
 def trading_dependency_binding(
@@ -2768,7 +2895,9 @@ def _entry_successor_sources(
     sources = archive_files(git_bytes("archive", "--format=tar", commit, "--", "src"))
     _need(all(name.startswith("src/") for name in sources)
           and "src/bybit_workbench/__init__.py" in sources, "SUCCESSOR_ENTRY_SOURCE_CLOSURE")
-    return replace(owner, local_sources=tuple(sorted(sources))), sources
+    delivery = _ENTRY_READER_DELIVERY in sources.get(_ENTRY_READER_SOURCE, b"").splitlines()
+    return replace(owner, local_sources=tuple(sorted(sources)),
+                   entry_reader_delivery=delivery), sources
 
 
 def _ordinary_successor_predecessor(
@@ -2875,6 +3004,8 @@ def _ordinary_successor_source_plan(
     is_entry = owner.component in _TRADING_ENTRY_OWNERS
     if is_entry:
         candidate_owner, sources = _entry_successor_sources(owner, commit, git_bytes)
+        _need(not prior_owner.entry_reader_delivery or candidate_owner.entry_reader_delivery,
+              "SUCCESSOR_ENTRY_READER_DELIVERY_REMOVED")
     else:
         sources = {name: git_bytes("show", commit + ":" + name)
                    for name in candidate_owner.local_sources}
@@ -10391,7 +10522,9 @@ def _file_successor_owner_matches(owner: BindingOwner) -> bool:
     if owner.component == "RUNTIME_RECOVERY_SUPERVISOR":
         return owner in (registered, _successor_owner(registered))
     if owner.component in _TRADING_ENTRY_OWNERS:
-        return (owner == replace(registered, local_sources=owner.local_sources)
+        return (owner == replace(registered, local_sources=owner.local_sources,
+                                 entry_reader_delivery=owner.entry_reader_delivery)
+                and (not owner.entry_reader_delivery or _ENTRY_READER_SOURCE in owner.local_sources)
                 and tuple(sorted(set(owner.local_sources))) == owner.local_sources
                 and all(name.startswith("src/") for name in owner.local_sources)
                 and "src/bybit_workbench/__init__.py" in owner.local_sources)

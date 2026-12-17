@@ -57,17 +57,33 @@ INDEX_DEF = (
 
 def git_delta(source: Path, head: str) -> dict[str, str]:
     git_read(source, "merge-base", "--is-ancestor", GLOBAL, head)
-    paths = git_read(source, "diff", "--no-renames", "--name-only", "-z", GLOBAL, head, "--")
+
+    def tree_blob(tree: str, raw: bytes) -> bytes:
+        item = git_read(source, "ls-tree", "-z", tree, "--", raw.decode())
+        parts = item.split(b"\t", 1)
+        require(len(parts) == 2 and parts[1] == raw + b"\0", "DELTA_TREE_PATH:" + raw.decode())
+        mode, kind, blob = parts[0].decode().split()
+        require(mode in ("100644", "100755") and kind == "blob",
+                "DELTA_TREE_TYPE:" + raw.decode())
+        return blob.encode()
+
+    raw_delta = git_read(
+        source, "diff", "--no-renames", "--name-status", "-z", GLOBAL, head, "--"
+    )
+    fields = raw_delta.split(b"\0")
+    require(fields[-1] == b"", "DELTA_STATUS_FORMAT")
+    fields.pop()
+    require(len(fields) % 2 == 0, "DELTA_STATUS_FORMAT")
     result = {}
-    for raw in paths.split(b"\0"):
-        if raw:
-            path = raw.decode()
-            # A deletion or non-blob path is never implicitly accepted.
-            item = git_read(source, "ls-tree", "-z", head, "--", path).split(b"\t", 1)
-            require(len(item) == 2 and item[1] == raw + b"\0", "DELTA_TREE_PATH:" + path)
-            mode, kind, blob = item[0].decode().split()
-            require(mode in ("100644", "100755") and kind == "blob", "DELTA_TREE_TYPE:" + path)
-            result[path] = blob
+    for status, raw in zip(fields[::2], fields[1::2], strict=True):
+        path = raw.decode()
+        require(status in {b"A", b"D", b"M", b"T"} and bool(raw), "DELTA_STATUS:" + path)
+        if status == b"D":
+            result[path] = tree_blob(GLOBAL, raw).decode()
+            require(git_read(source, "ls-tree", "-z", head, "--", path) == b"",
+                    "DELTA_DELETION_NOT_ABSENT:" + path)
+        else:
+            result[path] = tree_blob(head, raw).decode()
     return result
 
 

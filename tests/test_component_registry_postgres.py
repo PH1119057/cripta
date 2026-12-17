@@ -2151,3 +2151,53 @@ def test_same_artifact_lineage_transaction_reconciles_without_actuator(
         assert selected == prior
         assert plan_admission(selected) == admission
         assert not plan_lineage(selected)
+
+
+def test_entry_reader_metadata_audit_on_actual_postgres(admin):
+    """Only disposable PG; never create or inspect production credentials."""
+    import secrets
+
+    from psycopg import sql
+    from psycopg.rows import dict_row
+
+    from operations.infrastructure.cripta_postgres_audit import QUERIES
+
+    query = QUERIES["admin"]["entry_registry_reader_state"]
+
+    def snapshot():
+        with admin.cursor(row_factory=dict_row) as cur:
+            cur.execute(query)
+            rows = cur.fetchall()
+        assert [r["component_id"] for r in rows] == ["ENTRY_MAIN", "ENTRY_SUB"]
+        assert all(r["db_current_user"] == r["db_session_user"] == "postgres" for r in rows)
+        return {r["component_id"]: r for r in rows}
+
+    absent = snapshot()
+    assert all(not row["role_exists"] and not row["login_enabled"]
+               and not row["scram_verifier_present"] for row in absent.values())
+    roles = {}
+    for component in ("ENTRY_MAIN", "ENTRY_SUB"):
+        roles[component] = admin.execute(
+            "SELECT component_registry.provision_runtime_reader(%s)", (component,),
+        ).fetchone()[0]
+    provisioned = snapshot()
+    for row in provisioned.values():
+        assert row["role_exists"] and row["binding_exact"] and row["membership_exact"]
+        assert row["least_privilege_role"] and row["reader_group_safe"]
+        assert row["selected_view_readable"] and row["registry_scope_only"]
+        assert not row["login_enabled"] and not row["scram_verifier_present"]
+    admin.execute("SET LOCAL password_encryption = 'scram-sha-256'")
+    admin.execute(sql.SQL("ALTER ROLE {} LOGIN PASSWORD {}").format(
+        sql.Identifier(roles["ENTRY_MAIN"]), sql.Literal(secrets.token_urlsafe(32)),
+    ))
+    login = snapshot()
+    assert login["ENTRY_MAIN"]["login_enabled"] and login["ENTRY_MAIN"]["scram_verifier_present"]
+    assert not login["ENTRY_SUB"]["login_enabled"]
+    assert not login["ENTRY_SUB"]["scram_verifier_present"]
+    admin.execute(sql.SQL(
+        "GRANT SELECT (component_id) ON component_registry.component_release TO {}"
+    ).format(sql.Identifier(roles["ENTRY_MAIN"])))
+    drift = snapshot()
+    assert not drift["ENTRY_MAIN"]["registry_scope_only"]
+    assert drift["ENTRY_SUB"]["registry_scope_only"]
+    # The admin fixture rolls back both temporary roles and their ACLs.
