@@ -8,6 +8,7 @@ does not replace signed post-deploy or separately owner-authorized LIVE proof.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 import unittest
@@ -54,6 +55,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-commit", required=True)
     # Explicit offline-only Data-SSD candidate; never used by production installer.
     parser.add_argument("--staged-candidate", action="store_true")
+    parser.add_argument("--directed-subject")
     args = parser.parse_args(argv)
 
     if not _SHA40.fullmatch(args.expected_commit):
@@ -131,6 +133,18 @@ def main(argv: list[str] | None = None) -> int:
         candidate_archive=args.staged_candidate,
     ):
         return _stop("C2_FULL_SCHEMA_CI_MIGRATION_OR_SQL_FAILED")
+    if args.directed_subject:
+        from component_contract_endpoint_rehearsal_865 import run as run_endpoint_rehearsal
+
+        try:
+            proof = run_endpoint_rehearsal(
+                Path(args.directed_subject), candidate_root=expected,
+            )
+        except Exception as exc:
+            return _stop("DIRECTED_ENDPOINT_REHEARSAL:" + type(exc).__name__ + ":" + str(exc))
+        print("P90_DIRECTED_CONTRACT_ATTESTATION="
+              + json.dumps(proof, sort_keys=True, separators=(",", ":"),
+                            ensure_ascii=True, allow_nan=False), flush=True)
     print("C3_SIGNED_REAL_EXCHANGE=NOT_EXERCISED", flush=True)
     print(
         "P90_CANDIDATE_PREFLIGHT="
