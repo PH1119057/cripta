@@ -88,7 +88,7 @@ def test_safe_archive_preserves_only_executable_bits(tmp_path: Path) -> None:
         pytest.skip("POSIX mode semantics required")
     archive = tmp_path / "snapshot.tar"
     data = b"#!/bin/sh\nprintf ok\\n\n"
-    path = "operations/tool"
+    path = "tool"
     manifest = _manifest(path)
     manifest["files"][0]["blob"] = runner._git_blob_sha(data)
     with tarfile.open(archive, "w") as tar:
@@ -304,6 +304,7 @@ def test_fixture_copy_preserves_git_executable_mode_without_links(
     source = tmp_path / "source"
     destination = tmp_path / "destination"
     source.mkdir()
+    destination.mkdir()
     executable = source / "tool"
     executable.write_text("#!/bin/sh\n", encoding="utf-8")
     executable.chmod(0o755)
