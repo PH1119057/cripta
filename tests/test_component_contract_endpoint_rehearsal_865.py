@@ -431,6 +431,7 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
 
             with (
                 patch.object(archive, "_PARENT", parent),
+                patch.object(archive, "_DISPOSABLE_PARENT", parent),
                 patch.object(archive, "_REVIEWED_SOURCE", reviewed_root),
                 patch.object(archive, "_RESEARCH_WORKTREES", worktrees),
                 patch.object(archive, "_path_owned"),
@@ -532,3 +533,4 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
