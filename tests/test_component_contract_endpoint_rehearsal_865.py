@@ -178,6 +178,24 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
             run_path.with_suffix(".preflight.log").write_bytes(log)
             reference = {"run_id": run_id, "receipt_sha256": backfill.digest(receipt),
                          "log_sha256": backfill.digest(log)}
+            identity = json.loads(receipt)
+            self.assertTrue(all((
+                identity["id"] == run_id,
+                identity["expected_commit"] == subject["candidate_release"]["source_commit"],
+                identity["candidate_root"] == str(
+                    run_path.parent.parent / subject["candidate_release"]["source_commit"]
+                ),
+                identity["preflight_log"] == str(run_path.with_suffix(".preflight.log")),
+                identity["preflight_log_sha256"] == reference["log_sha256"],
+                identity["state"] == "PASS",
+                identity["test_cluster_stopped"] is True,
+                identity["mode"] == "OFFLINE_EXACT_GITHUB_TREE_RECONSTRUCTED_RUNTIME_REHEARSAL",
+                identity["github_tree_inventory_sha256"] == "2" * 64,
+                all(identity[key] is False for key in (
+                    "prod_db_changed", "prod_services_changed", "prod_symlink_changed",
+                    "exchange_mutation",
+                )),
+            )), identity)
             backfill.verify_candidate_contract_rehearsal(
                 subject, reference, receipt, log, receipt_path=run_path,
             )
