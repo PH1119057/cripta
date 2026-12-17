@@ -83,7 +83,9 @@ def test_safe_archive_rejects_symlink(tmp_path: Path) -> None:
         runner._extract_safe(archive, manifest, tmp_path / "dest")
 
 
-def test_safe_archive_preserves_only_executable_bits(tmp_path: Path) -> None:
+def test_safe_archive_preserves_only_executable_bits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     if os.name != "posix":
         pytest.skip("POSIX mode semantics required")
     archive = tmp_path / "snapshot.tar"
@@ -98,6 +100,9 @@ def test_safe_archive_preserves_only_executable_bits(tmp_path: Path) -> None:
         tar.addfile(info, io.BytesIO(data))
     manifest["package_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
 
+    # Ownership finalization belongs to the root-only stage command; this
+    # unit isolates extraction mode/hash behavior under the test actor.
+    monkeypatch.setattr(runner, "_chown_tree", lambda *_args, **_kwargs: None)
     destination = tmp_path / "dest"
     runner._extract_safe(archive, manifest, destination)
     extracted = destination / "payload" / path
