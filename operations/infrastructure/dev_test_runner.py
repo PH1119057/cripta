@@ -1226,7 +1226,8 @@ def launch(
     command.extend((
         "--setenv=DEV_TEST_SANDBOX_ROOT=/data/cripta/research/devtest/dev-env-001",
         "--setenv=DEV_TEST_SANDBOX_PGROOT=" + str(PROD_PG),
-        "--setenv=DEV_TEST_SANDBOX_CANDIDATE=" + str(PROD_CANDIDATE),
+        "--setenv=DEV_TEST_SANDBOX_CANDIDATE=" + str(CANDIDATE_PARENT),
+        "--setenv=P90_CANDIDATE_ROOT=" + str(CANDIDATE_PARENT),
         "--setenv=DEV_TEST_SANDBOX_WHEELHOUSE=/data/cripta/research/devtest/dev-env-001/wheelhouse",
         "--setenv=DEV_TEST_SANDBOX_TOOLING_VENV=/data/cripta/research/devtest/dev-env-001/tooling-venv",
         "--setenv=DEV_TEST_TRUSTED_LAUNCHER=" + str(TRUSTED_CHILD),
@@ -1274,7 +1275,7 @@ def _candidate_command(
         str(payload / "operations/infrastructure/p90_causal_candidate_archive_865.py"),
         "--expected-commit", HISTORICAL, "--reviewed-main", reviewed_main,
         "--existing-receipt", PRIOR_RECEIPT,
-        "--directed-subject", str(PROD_CANDIDATE / "runs" / SUBJECT_NAME),
+        "--directed-subject", str(CANDIDATE_PARENT / "runs" / SUBJECT_NAME),
     ]
 
 

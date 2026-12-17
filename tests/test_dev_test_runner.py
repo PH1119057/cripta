@@ -173,6 +173,10 @@ def test_candidate_commands_use_static_profile_contract() -> None:
     assert "--directed-subject" in runner._candidate_command(
         Path("/run/payload"), "codex002-fix", "a" * 40,
     )
+    command = runner._candidate_command(Path("/run/payload"), "codex002-fix", "a" * 40)
+    assert command[command.index("--directed-subject") + 1] == str(
+        runner.CANDIDATE_PARENT / "runs" / runner.SUBJECT_NAME
+    )
     with pytest.raises(runner.RunnerBlocked, match="EMPTY_SCOPE_NOT_EXECUTABLE"):
         runner._candidate_command(
             Path("/run/payload"), "ruff", "a" * 40, selected_paths=[],

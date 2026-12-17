@@ -23,7 +23,9 @@ from uuid import uuid4
 
 _REPO = Path("/data/cripta/research/worktrees/p90_causal_c2_865_20261119")
 _REVIEWED_SOURCE = Path("/srv/cripta/source_checkout")
-_PARENT = Path("/data/cripta/research/testenvs/p90_causal_candidate_865")
+_DEFAULT_PARENT = Path("/data/cripta/research/testenvs/p90_causal_candidate_865")
+_DISPOSABLE_PARENT = Path("/data/cripta/devtest-001/testenvs/p90_causal_candidate_865")
+_PARENT = Path(os.environ.get("P90_CANDIDATE_ROOT", str(_DEFAULT_PARENT)))
 _RESEARCH_WORKTREES = Path("/data/cripta/research/worktrees")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
@@ -99,6 +101,11 @@ def _path_owned(path: Path, *, create: bool = False):
     stat = path.stat()
     if stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
         raise CandidateBlocked("EXPECTED_PRIVATE_OWNER_MODE")
+
+
+def _candidate_root_is_allowed() -> None:
+    if _PARENT not in {_DEFAULT_PARENT, _DISPOSABLE_PARENT}:
+        raise CandidateBlocked("CANDIDATE_ROOT_NOT_ALLOWLISTED")
 
 
 def _reviewed_source_root(root: Path | None, reviewed_main: str) -> Path:
@@ -576,6 +583,7 @@ def run(sha: str, reviewed_main: str | None = None, *,
     try:
         if os.geteuid() != 107:
             raise CandidateBlocked("ACTOR_NOT_CRIPTA")
+        _candidate_root_is_allowed()
         if not _SHA.fullmatch(sha):
             raise CandidateBlocked("COMMIT_SHA_INVALID")
         if directed_subject is not None and reviewed_main is None:
