@@ -12,14 +12,21 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$Commit,
+    [string]$BaseCommit = "main",
     [string]$OutputDirectory = (Join-Path $PWD "devtest-snapshots")
 )
 
 $ErrorActionPreference = "Stop"
 $resolvedCommit = (& git rev-parse --verify "$Commit^{commit}").Trim()
 $tree = (& git rev-parse --verify "$resolvedCommit^{tree}").Trim()
+$resolvedBase = (& git rev-parse --verify "$BaseCommit^{commit}").Trim()
+$mergeBase = (& git merge-base $resolvedBase $resolvedCommit).Trim()
+$changedFiles = @(& git diff --name-only $mergeBase $resolvedCommit)
 if ($resolvedCommit -notmatch '^[0-9a-f]{40}$' -or $tree -notmatch '^[0-9a-f]{40}$') {
     throw "Git identity verification failed"
+}
+if ($resolvedBase -notmatch '^[0-9a-f]{40}$' -or $mergeBase -notmatch '^[0-9a-f]{40}$') {
+    throw "Git base identity verification failed"
 }
 
 $paths = @(
@@ -49,6 +56,8 @@ try {
         schema = 1
         source_commit = $resolvedCommit
         source_tree = $tree
+        base_commit = $resolvedBase
+        changed_files = $changedFiles
         package_sha256 = $packageSha
         files = $files
         created_at_utc = [DateTime]::UtcNow.ToString("o")

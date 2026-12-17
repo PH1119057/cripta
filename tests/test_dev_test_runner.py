@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import tarfile
 from pathlib import Path
 
@@ -17,6 +18,7 @@ def _manifest(path: str = "pyproject.toml") -> dict:
         "source_tree": "b" * 40,
         "package_sha256": "c" * 64,
         "files": [{"path": path, "blob": "d" * 40}],
+        "changed_files": [path],
     }
 
 
@@ -159,6 +161,51 @@ def test_progress_control_rejects_arbitrary_failure_without_prior_gate() -> None
     )
 
 
+def test_exit_zero_with_failure_evidence_is_rejected() -> None:
+    state, failure, reason = runner._classify_control(
+        "codex002-fix", 0,
+        "CANDIDATE_OFFLINE_END_TO_END=FAIL:CANDIDATE_PRIOR_REVIEWED_TOOLING_EVIDENCE\n",
+        prior_gate_proven=True,
+    )
+    assert (state, failure, reason) == (
+        "FAIL", "CANDIDATE_PRIOR_REVIEWED_TOOLING_EVIDENCE", "EXIT0_WITH_FAILURE_EVIDENCE",
+    )
+
+
+def test_prior_gate_is_bound_to_current_run_evidence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(runner, "RUNS", tmp_path)
+    run_id = "20261217T120000Z_aaaaaaaaaa"
+    prior = tmp_path / run_id
+    prior.mkdir()
+    log = prior / "runner.log"
+    log.write_text(
+        "CANDIDATE_OFFLINE_END_TO_END=FAIL:CANDIDATE_PRIOR_RECEIPT_IDENTITY\n",
+        encoding="utf-8",
+    )
+    receipt = {
+        "state": "CONTROL_PASS", "profile": "codex002-baseline",
+        "source_commit": "a" * 40, "reviewed_main": "b" * 40,
+        "actual_failure": "CANDIDATE_PRIOR_RECEIPT_IDENTITY",
+        "log": str(log), "log_sha256": runner._sha256(log),
+    }
+    receipt_path = prior / "receipt.json"
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    manifest = {
+        "profile": "codex002-baseline", "state": "CONTROL_PASS",
+        "source_commit": "a" * 40, "reviewed_main": "b" * 40,
+        "receipt_sha256": runner._sha256(receipt_path),
+    }
+    (prior / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    current = {
+        "prior_run_id": run_id, "source_commit": "a" * 40, "reviewed_main": "b" * 40,
+    }
+    assert runner._prior_gate_proven(current) is True
+    receipt_path.write_text(json.dumps({**receipt, "log_sha256": "0" * 64}), encoding="utf-8")
+    assert runner._prior_gate_proven(current) is False
+
+
 def test_unit_name_accepts_canonical_uppercase_run_id() -> None:
     run_id = "20261217T170000Z_aaaaaaaaaa"
     assert runner._unit_name(run_id) == "cripta-devtest-" + run_id
@@ -170,6 +217,9 @@ def test_target_selection_is_allowlisted() -> None:
     ]
     with pytest.raises(runner.RunnerBlocked, match="TARGET_NOT_ALLOWLISTED"):
         runner._target_paths("tests/test_dev_test_runner.py")
+    assert runner._target_paths("devtest-control") == [
+        "tests/test_dev_test_runner.py::test_exit_zero_with_failure_evidence"
+    ]
 
 
 def test_tooling_requirements_are_exact_lock_dependency_closure() -> None:
@@ -181,6 +231,28 @@ def test_tooling_requirements_are_exact_lock_dependency_closure() -> None:
     assert [item.split("==", 1)[0] for item in requirements] == sorted(
         item.split("==", 1)[0] for item in requirements
     )
+
+
+def test_snapshot_scope_selects_changed_acceptance_files() -> None:
+    metadata = {
+        "files": [{"path": path} for path in (
+            "operations/infrastructure/dev_test_runner.py",
+            "tests/test_dev_test_runner.py",
+            "README.md",
+        )],
+        "changed_files": [
+            "operations/infrastructure/dev_test_runner.py",
+            "tests/test_dev_test_runner.py",
+            "README.md",
+        ],
+    }
+    assert runner._selected_paths("ruff", metadata, None) == [
+        "operations/infrastructure/dev_test_runner.py",
+        "tests/test_dev_test_runner.py",
+    ]
+    assert runner._selected_paths("mypy", metadata, None) == [
+        "operations/infrastructure/dev_test_runner.py",
+    ]
 
 
 def test_exclusive_lock_rejects_second_writer(
