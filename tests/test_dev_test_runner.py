@@ -57,9 +57,10 @@ def test_profile_allowlist_is_small_and_explicit() -> None:
 def test_candidate_command_keeps_historical_and_reviewed_identities_separate(
     tmp_path: Path,
 ) -> None:
-    command = runner._candidate_command(tmp_path, "codex002-baseline")
+    reviewed_main = "a" * 40
+    command = runner._candidate_command(tmp_path, "codex002-baseline", reviewed_main)
     assert command[command.index("--expected-commit") + 1] == runner.HISTORICAL
-    assert command[command.index("--reviewed-main") + 1] == runner.REVIEWED_MAIN
+    assert command[command.index("--reviewed-main") + 1] == reviewed_main
     assert command[command.index("--existing-receipt") + 1] == runner.PRIOR_RECEIPT
 
 
@@ -91,6 +92,7 @@ def test_progress_control_requires_real_next_failure() -> None:
     state, failure, reason = runner._classify_control(
         "codex002-fix", 2,
         "CANDIDATE_OFFLINE_END_TO_END=FAIL:CANDIDATE_PRIOR_REVIEWED_TOOLING_EVIDENCE\n",
+        prior_gate_proven=True,
     )
     assert (state, failure) == ("CONTROL_PASS", "CANDIDATE_PRIOR_REVIEWED_TOOLING_EVIDENCE")
     assert reason == "PROVEN_PROGRESS_TO_NEXT_FAILURE"
@@ -107,6 +109,12 @@ def test_progress_control_requires_real_next_failure() -> None:
         ("FOREIGN=CANDIDATE_OFFLINE_END_TO_END=FAIL:FOREIGN\n", "PROGRESS_CONTROL_NOT_PROVEN"),
         ("CANDIDATE_OFFLINE_END_TO_END=PASS\n"
          "CANDIDATE_OFFLINE_END_TO_END=FAIL:NEXT_STAGE\n", "CONTROL_EVIDENCE_CONTRADICTORY"),
+        ("CANDIDATE_OFFLINE_END_TO_END=FAIL:WORKTREE_SHA_OR_CLEAN_MISMATCH\n",
+         "PROGRESS_CONTROL_NOT_PROVEN"),
+        ("CANDIDATE_OFFLINE_END_TO_END=FAIL:UNRELATED_ERROR\n",
+         "PROGRESS_CONTROL_NOT_PROVEN"),
+        ("CANDIDATE_OFFLINE_END_TO_END=FAIL:CANDIDATE_PRIOR_RECEIPT_IDENTITY\n",
+         "PROGRESS_CONTROL_NOT_PROVEN"),
     ],
 )
 def test_progress_control_rejects_missing_corrupt_duplicate_foreign_or_contradictory_evidence(
@@ -114,7 +122,6 @@ def test_progress_control_rejects_missing_corrupt_duplicate_foreign_or_contradic
 ) -> None:
     state, failure, reason = runner._classify_control("codex002-fix", 2, output)
     assert state == "FAIL"
-    assert failure is None
     assert reason == error
 
 
@@ -128,9 +135,47 @@ def test_expected_negative_control_requires_exact_original_failure() -> None:
 
 
 def test_candidate_commands_use_static_profile_contract() -> None:
-    command = runner._candidate_command(Path("/run/payload"), "compile")
-    assert command == ["/usr/bin/python3", "-m", "compileall", "-q", "."]
-    assert "--directed-subject" in runner._candidate_command(Path("/run/payload"), "codex002-fix")
+    command = runner._candidate_command(Path("/run/payload"), "compile", "a" * 40)
+    assert command == [str(runner.TOOLING_VENV / "bin/python"), "-m", "compileall", "-q", "-f",
+                       "operations/infrastructure", "src", "tests", "config", "research/server"]
+    assert "--directed-subject" in runner._candidate_command(
+        Path("/run/payload"), "codex002-fix", "a" * 40,
+    )
+
+
+def test_progress_control_rejects_arbitrary_failure_without_prior_gate() -> None:
+    state, failure, reason = runner._classify_control(
+        "codex002-fix", 2,
+        "CANDIDATE_OFFLINE_END_TO_END=FAIL:CANDIDATE_PRIOR_REVIEWED_TOOLING_EVIDENCE\n",
+        prior_gate_proven=False,
+    )
+    assert (state, failure, reason) == (
+        "FAIL", "CANDIDATE_PRIOR_REVIEWED_TOOLING_EVIDENCE", "PROGRESS_CONTROL_NOT_PROVEN",
+    )
+
+
+def test_unit_name_accepts_canonical_uppercase_run_id() -> None:
+    run_id = "20261217T170000Z_aaaaaaaaaa"
+    assert runner._unit_name(run_id) == "cripta-devtest-" + run_id
+
+
+def test_target_selection_is_allowlisted() -> None:
+    assert runner._target_paths("component-registry-schema") == [
+        "tests/test_component_registry_schema.py"
+    ]
+    with pytest.raises(runner.RunnerBlocked, match="TARGET_NOT_ALLOWLISTED"):
+        runner._target_paths("tests/test_dev_test_runner.py")
+
+
+def test_tooling_requirements_are_exact_lock_dependency_closure() -> None:
+    requirements = runner._locked_requirements(Path("uv.lock"))
+    assert "pytest==8.4.2" in requirements
+    assert "mypy==1.20.2" in requirements
+    assert "ruff==0.16.3" in requirements
+    assert "pydantic==2.13.4" in requirements
+    assert [item.split("==", 1)[0] for item in requirements] == sorted(
+        item.split("==", 1)[0] for item in requirements
+    )
 
 
 def test_exclusive_lock_rejects_second_writer(

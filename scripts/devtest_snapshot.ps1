@@ -57,7 +57,9 @@ try {
     $manifestPath = Join-Path $OutputDirectory ($resolvedCommit + ".json")
     $archivePath = Join-Path $OutputDirectory ($resolvedCommit + ".tar")
     Copy-Item -LiteralPath $archive -Destination $archivePath -Force
-    $manifest | ConvertTo-Json -Depth 6 | Set-Content -Encoding UTF8 -LiteralPath $manifestPath
+    $manifestJson = $manifest | ConvertTo-Json -Depth 6
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($manifestPath, $manifestJson + [Environment]::NewLine, $utf8NoBom)
     Write-Output ("ARCHIVE=" + (Resolve-Path -LiteralPath $archivePath))
     Write-Output ("MANIFEST=" + (Resolve-Path -LiteralPath $manifestPath))
     Write-Output ("COMMIT=" + $resolvedCommit)
