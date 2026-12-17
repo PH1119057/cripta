@@ -1,4 +1,5 @@
 """Gateway dependency-only successor tests; no privileged or network operations."""
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -120,6 +121,23 @@ def test_legacy_predecessor_operator_is_repaired_only_by_prepare(monkeypatch, tm
         adapter._prior_operator_binding(
             tmp_path / "activation-backup", allow_stage=False,
         )
+
+
+def test_legacy_predecessor_operator_reattestation_is_read_only(monkeypatch, tmp_path):
+    operator = b"#!/bin/sh\nexit 0\n"
+    backup = tmp_path / "legacy-bind"
+    backup.mkdir()
+    expected = hashlib.sha256(operator).hexdigest()
+
+    def read(path, *_args, **_kwargs):
+        return operator if path == adapter._OLD_OPERATOR else path.read_bytes()
+
+    monkeypatch.setattr(adapter, "read_file", read)
+
+    assert adapter._prior_operator_binding(
+        backup, allow_stage=False, expected_sha256=expected,
+    ) == operator
+    assert not (backup / "prior.operator").exists()
 
 
 def test_gateway_repeated_sealed_dashboard_binding_preserves_exact_template():
