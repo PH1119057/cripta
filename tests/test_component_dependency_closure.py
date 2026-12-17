@@ -336,7 +336,7 @@ class RegistryActivationTests(unittest.TestCase):
         self.adapter._writer.receipts.active.return_value = self.old
         self.adapter.activate.return_value = "ACTIVATED"
         self.adapter.reconcile.return_value = "ACTIVATED"
-        self.plan = SimpleNamespace(index=self.new, previous_generation="g1")
+        self.plan = SimpleNamespace(index=self.new, generation_id="g2", previous_generation="g1")
         self.readback = Mock(return_value=(self.old, self.pids))
         self.tx = dep.RegistryActivation(self.adapter, self.plan, self.readback)
 
@@ -357,6 +357,35 @@ class RegistryActivationTests(unittest.TestCase):
         with self.assertRaisesRegex(dep.DependencyClosureBlocked, "TRANSITION_PRIOR"):
             self.tx.begin()
         self.adapter.prepare.assert_not_called()
+
+    def test_recovery_proves_no_transition_started_without_journal(self):
+        self.adapter._writer.receipts.transition_phase.return_value = None
+        self.adapter._writer.receipts.pending.return_value = None
+        self.adapter._writer.database.observe.return_value = SimpleNamespace(
+            active=self.old, candidate=None, activation_evidence=(),
+        )
+
+        self.assertTrue(self.tx.prove_unstarted("a" * 64))
+        self.adapter._writer.receipts.verify_index.assert_called_once_with(self.old)
+        self.adapter._loaded.assert_called_once_with(self.old, self.pids)
+
+    def test_recovery_rejects_physical_or_database_progress_without_journal(self):
+        self.adapter._writer.receipts.transition_phase.return_value = None
+        self.adapter._writer.receipts.pending.return_value = None
+        self.adapter._writer.database.observe.return_value = SimpleNamespace(
+            active=self.new, candidate=("ACTIVE", "g1", None), activation_evidence=({"x": 1},),
+        )
+
+        self.assertFalse(self.tx.prove_unstarted("a" * 64))
+        self.adapter._loaded.assert_not_called()
+
+    def test_recovery_rejects_any_existing_transition_phase(self):
+        self.adapter._writer.receipts.transition_phase.side_effect = (
+            lambda _request, phase: b"journal" if phase == "fenced" else None
+        )
+
+        self.assertFalse(self.tx.prove_unstarted("a" * 64))
+        self.readback.assert_not_called()
 
     def test_lost_reply(self):
         self.tx.begin()

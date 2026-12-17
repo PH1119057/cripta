@@ -588,6 +588,36 @@ class RegistryActivation:
         self.readback = readback
         self.prior: bytes | None = None
 
+    def prove_unstarted(self, request_sha256: str) -> bool:
+        """Prove that this request never reached the registry actuator.
+
+        Recovery normally requires the immutable intent journal.  A worker may
+        nevertheless fail before that journal is written (for example while
+        reading the reviewed Git tree).  In that narrow case the controller may
+        continue only when every transition phase is absent and the independent
+        readback still proves the exact predecessor is selected with no pending
+        database candidate or activation evidence.  This is a read-only proof;
+        it does not create a journal, claim, or registry mutation.
+        """
+        _need(_SHA.fullmatch(request_sha256) is not None, "TRANSITION_REQUEST")
+        store = self.adapter._writer.receipts
+        if any(store.transition_phase(request_sha256, phase) is not None
+               for phase in ("intent", "fenced", "physical", "commit-intent", "terminal")):
+            return False
+        prior, pids = self.readback()
+        observed = self.adapter._writer.database.observe(self.plan.generation_id)
+        if not (
+            prior == observed.active == store.active()
+            and json.loads(prior)["generation_id"] == self.plan.previous_generation
+            and store.pending() is None
+            and observed.candidate is None
+            and not observed.activation_evidence
+        ):
+            return False
+        store.verify_index(prior)
+        self.adapter._loaded(prior, pids)
+        return True
+
     def begin(self) -> None:
         _need(self.prior is None, "TRANSITION_ALREADY_BEGUN")
         prior, pids = self.readback()
