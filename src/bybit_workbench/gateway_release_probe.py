@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from bybit_workbench.component_identity_planner import DIGEST, digest, require
+from bybit_workbench.component_identity_planner import DIGEST, SHA, digest, require
 from bybit_workbench.gateway_delta_865 import INDEX_DEF, ROOTS
 from bybit_workbench.gateway_live_components import GLOBAL, MARKET
 
@@ -101,7 +101,7 @@ def safety_snapshot() -> dict[str, Any]:
     return result
 
 
-def validate_safety_snapshot(row: dict[str, Any]) -> None:
+def validate_safety_snapshot(row: dict[str, Any], *, historical: bool = False) -> None:
     require(set(row) == {"checked_at", "signed", "consumers", "status", "mainnet",
                          "permissions", "arms", "account_arms", "commands"}
             and row["mainnet"] is False and all(type(row[k]) is int and row[k] == 0
@@ -136,8 +136,11 @@ def validate_safety_snapshot(row: dict[str, Any]) -> None:
         ("exit", "P90_R06_EXIT_OWNER_READY_FLAT", GLOBAL, 5),
     ):
         status = row["status"][label]
+        commit_ok = (SHA.fullmatch(status.get("commit", "")) is not None
+                     if historical and label == "observer" else
+                     status.get("commit") == commit)
         require(set(status) == {"state", "commit", "observed_at"}
-                and status["state"] == state and status["commit"] == commit
+                and status["state"] == state and commit_ok
                 and fresh(status["observed_at"], ttl), "GATEWAY_STATUS_RECEIPT:" + label)
 
 

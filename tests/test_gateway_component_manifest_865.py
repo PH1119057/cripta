@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 
 import pytest
 
 from bybit_workbench import gateway_component_manifest as manifest
+from bybit_workbench import gateway_release_probe as probe
 from bybit_workbench.component_identity_planner import IdentityBlocked, canonical, digest
 from bybit_workbench.gateway_component_manifest import checked_seal
 
@@ -59,3 +61,33 @@ def test_dashboard_missing_envfiles_never_inferred(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(manifest.subprocess, "check_output", lambda *a, **kw: raw)
     with pytest.raises(IdentityBlocked, match="GATEWAY_UNIT_FIELDS"):
         manifest._effective_properties("cripta-dashboard.service")
+
+
+def test_historical_safety_accepts_sealed_predecessor_observer_commit() -> None:
+    stamp = datetime.now(UTC).isoformat()
+    signed = {}
+    consumers = {}
+    for label, (account, connector) in probe.ACCOUNTS.items():
+        signed[label] = {
+            "account": account, "state": "FLAT", "observed_at": stamp,
+            "uid_sha256": "a" * 64, "open_positions": 0, "open_orders": 0,
+            "pending_commands": 0,
+        }
+        consumers[label] = {
+            "account": account, "connector": connector, "cohort": probe.GLOBAL,
+            "state": "READY", "observed_at": stamp,
+        }
+    row = {
+        "checked_at": stamp, "signed": signed, "consumers": consumers,
+        "status": {
+            "observer": {"state": "R06_PG_NO_ORDER_SOURCE_ONLY",
+                          "commit": "f" * 40, "observed_at": stamp},
+            "exit": {"state": "P90_R06_EXIT_OWNER_READY_FLAT",
+                      "commit": probe.GLOBAL, "observed_at": stamp},
+        },
+        "mainnet": False, "permissions": 0, "arms": 0,
+        "account_arms": 0, "commands": 0,
+    }
+    with pytest.raises(IdentityBlocked, match="GATEWAY_STATUS_RECEIPT:observer"):
+        probe.validate_safety_snapshot(row)
+    probe.validate_safety_snapshot(row, historical=True)
