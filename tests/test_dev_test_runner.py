@@ -100,7 +100,8 @@ def test_progress_control_requires_real_next_failure() -> None:
     ("output", "error"),
     [
         ("", "PROGRESS_CONTROL_NOT_PROVEN"),
-        ("CANDIDATE_OFFLINE_END_TO_END=FAIL:bad-value\n", "CONTROL_EVIDENCE_CORRUPT"),
+        ("CANDIDATE_OFFLINE_END_TO_END=FAIL:bad-value\n",
+         "CONTROL_EVIDENCE_CORRUPT"),
         ("CANDIDATE_OFFLINE_END_TO_END=FAIL:A\n"
          "CANDIDATE_OFFLINE_END_TO_END=FAIL:B\n", "CONTROL_EVIDENCE_DUPLICATE"),
         ("FOREIGN=CANDIDATE_OFFLINE_END_TO_END=FAIL:FOREIGN\n", "PROGRESS_CONTROL_NOT_PROVEN"),
