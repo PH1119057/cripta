@@ -33,26 +33,24 @@ if hasattr(os, "geteuid"):
 
 
 def _subject():
-    contracts = []
-    lanes = (
-        ("r06-checkpoint", "p90.r06.checkpoint-observation", "ENTRY_OBSERVER"),
-        ("entry-main-baseline", "p90.entry.disarmed-baseline", "ENTRY_MAIN"),
-        ("entry-sub-baseline", "p90.entry.disarmed-baseline", "ENTRY_SUB"),
-        ("private-proof", "p90.private.signed-proof", "PRIVATE_RUNTIME"),
-        ("private-account", "p90.private.account-generation", "PRIVATE_RUNTIME"),
-        ("exit-status", "p90.exit.owner-status", "EXIT"),
-        ("entry-main-health", "p90.entry.account-health", "ENTRY_MAIN"),
-        ("entry-sub-health", "p90.entry.account-health", "ENTRY_SUB"),
+    candidate = ComponentRelease(
+        "GATEWAY", "gateway-release", "f" * 40, "1" * 64, "2" * 64,
     )
-    for lane, contract, provider in lanes:
+    required = catalogue.declared_requirements(candidate)
+    contracts = []
+    for requirement in required:
         contracts.append([
-            "GATEWAY", "gateway-release", lane, "REQUIRES", contract, None,
-            "1.0.0", "1.1.0", provider, "a" * 64, False,
+            requirement.component_id, requirement.release_id, requirement.requirement_id,
+            "REQUIRES", requirement.contract_id, None, str(requirement.versions.minimum),
+            str(requirement.versions.maximum_exclusive), requirement.provider_component_id,
+            requirement.schema_behavior_digest, requirement.optional,
         ])
     resolutions = [
-        ["GATEWAY", "gateway-release", lane, provider, provider.lower() + "-release",
-         "provide:" + "b" * 64, "COMPATIBLE", "CONTRACT_MATCH"]
-        for lane, _contract, provider in lanes
+        ["GATEWAY", "gateway-release", requirement.requirement_id,
+         requirement.provider_component_id,
+         requirement.provider_component_id.lower() + "-release",
+         "provide:" + requirement.schema_behavior_digest, "COMPATIBLE", "CONTRACT_MATCH"]
+        for requirement in required
     ]
     return {
         "schema": 1, "request_sha256": "c" * 64,
