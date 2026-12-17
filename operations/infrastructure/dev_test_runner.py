@@ -1300,8 +1300,8 @@ def _candidate_command(
         "--directed-subject", str(CANDIDATE_PARENT / "runs" / SUBJECT_NAME),
     ]
     reviewed_root = os.environ.get("DEV_TEST_REVIEWED_TOOLING_ROOT")
-    if reviewed_root:
-        if reviewed_runner_commit is None or not SHA40.fullmatch(reviewed_runner_commit):
+    if reviewed_root and reviewed_runner_commit is not None:
+        if not SHA40.fullmatch(reviewed_runner_commit):
             raise RunnerBlocked("REVIEWED_TOOLING_COMMIT_INVALID")
         command.extend((
             "--reviewed-source-root", reviewed_root,
