@@ -73,7 +73,11 @@ function validateScope(headRef, paths, labels=[]) {
       errors.push(`LEDGER_REGISTRATION_APPROVAL_REQUIRED: ${path}`);
       continue;
     }
+    // An owner-approved CORE PR may carry the permanent documentation/bootstrap
+    // change that is causally required by the executable rail.  Keep the
+    // explicit label requirement; without it, CORE remains executable-only.
     const allowed=stream==="cross" ||
+       (stream==="core" && kind==="docs" && ownerLabels.has("owner-approved-cross-contour")) ||
        (stream==="research" && (kind==="research"||kind==="ledger")) ||
        (stream==="docs" && kind==="docs") ||
        (stream==="core" && kind==="core") ||

@@ -186,6 +186,20 @@ const cases=[
     false
   ],
   [
+    "owner-approved CORE may carry causal docs",
+    "core/dev-env-001-robot",
+    ["AGENTS.md", "docs/DEVELOPMENT_RELEASE_RULES_RU.md", "operations/infrastructure/dev_test_runner.py"],
+    ["owner-approved-cross-contour"],
+    true
+  ],
+  [
+    "CORE docs still require owner approval",
+    "core/dev-env-001-robot",
+    ["AGENTS.md", "operations/infrastructure/dev_test_runner.py"],
+    [],
+    false
+  ],
+  [
     "invalid traversal denied",
     "research/a",
     [
