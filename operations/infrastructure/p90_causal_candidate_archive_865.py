@@ -108,7 +108,7 @@ def _candidate_root_is_allowed() -> None:
         raise CandidateBlocked("CANDIDATE_ROOT_NOT_ALLOWLISTED")
 
 
-def _reviewed_source_root(root: Path | None, reviewed_main: str) -> Path:
+def _reviewed_source_root(root: Path | None, reviewed_commit: str) -> Path:
     """Resolve reviewed tooling without allowing candidate/source confusion.
 
     The installed runner defaults to the protected operational mirror.  A
@@ -116,8 +116,8 @@ def _reviewed_source_root(root: Path | None, reviewed_main: str) -> Path:
     but only when its exact reviewed commit and clean, actor-owned identity
     are proven before any candidate bytes are executed.
     """
-    if not _SHA.fullmatch(reviewed_main):
-        raise CandidateBlocked("REVIEWED_MAIN_INVALID")
+    if not _SHA.fullmatch(reviewed_commit):
+        raise CandidateBlocked("REVIEWED_RUNNER_COMMIT_INVALID")
     selected = _REVIEWED_SOURCE if root is None else root
     if selected.is_symlink() or selected.resolve() != selected or not selected.is_dir():
         raise CandidateBlocked("REVIEWED_SOURCE_ROOT_INVALID")
@@ -130,7 +130,7 @@ def _reviewed_source_root(root: Path | None, reviewed_main: str) -> Path:
     dirty = _checked(
         ["git", "-C", str(selected), "status", "--porcelain=v1"], timeout=20,
     )
-    if head != reviewed_main or dirty:
+    if head != reviewed_commit or dirty:
         raise CandidateBlocked("REVIEWED_SOURCE_ROOT_SHA_OR_CLEAN_MISMATCH")
     return selected
 
@@ -569,7 +569,8 @@ def _verify_existing_archive(repo: Path, candidate: Path, sha: str) -> None:
 def run(sha: str, reviewed_main: str | None = None, *,
         runner_commit: str | None = None, existing_receipt: str | None = None,
         directed_subject: str | None = None,
-        reviewed_source_root: Path | None = None) -> int:
+        reviewed_source_root: Path | None = None,
+        reviewed_runner_commit: str | None = None) -> int:
     started = datetime.now(UTC)
     run_id = started.strftime("%Y%m%dT%H%M%SZ") + "_" + uuid4().hex[:10]
     manifest = {
@@ -594,8 +595,11 @@ def run(sha: str, reviewed_main: str | None = None, *,
                 or (runner_commit is not None and reviewed_main is not None)):
             raise CandidateBlocked("CANDIDATE_REHEARSAL_MODE")
         reviewed_source = None
+        tooling_commit = reviewed_runner_commit or reviewed_main
         if reviewed_main is not None:
-            reviewed_source = _reviewed_source_root(reviewed_source_root, reviewed_main)
+            if tooling_commit is None:
+                raise CandidateBlocked("REVIEWED_RUNNER_COMMIT_MISSING")
+            reviewed_source = _reviewed_source_root(reviewed_source_root, tooling_commit)
         repo = _REPO if reviewed_source is None else reviewed_source
         if repo.resolve() != repo or not repo.is_dir():
             raise CandidateBlocked("WORKTREE_INVALID")
@@ -665,7 +669,7 @@ def run(sha: str, reviewed_main: str | None = None, *,
             _run_candidate(candidate, sha, run_id, rebuild_venv=existing_receipt is not None,
                            directed_subject=subject,
                            reviewed_runner_root=reviewed_runner,
-                           reviewed_runner_commit=reviewed_main)
+                           reviewed_runner_commit=tooling_commit)
             _require_stopped_test_cluster()
             _verify_rehearsed_source_bytes(repo, candidate, sha)
             if _inventory_digest(repo, sha) != manifest["github_tree_inventory_sha256"]:
@@ -709,6 +713,7 @@ def main(argv=None):
     parser.add_argument("--existing-receipt")
     parser.add_argument("--directed-subject")
     parser.add_argument("--reviewed-source-root")
+    parser.add_argument("--reviewed-runner-commit")
     options = parser.parse_args(argv)
     return run(options.expected_commit, options.reviewed_main,
                runner_commit=options.runner_commit, existing_receipt=options.existing_receipt,
@@ -716,7 +721,8 @@ def main(argv=None):
                reviewed_source_root=(
                    Path(options.reviewed_source_root)
                    if options.reviewed_source_root else None
-               ))
+               ),
+               reviewed_runner_commit=options.reviewed_runner_commit)
 
 
 if __name__ == "__main__":

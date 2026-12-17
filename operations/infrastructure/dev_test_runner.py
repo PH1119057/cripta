@@ -1245,6 +1245,7 @@ def launch(
         # path; never expose the host-only path to the actor child.
         "--setenv=DEV_TEST_SANDBOX_CANDIDATE=" + str(PROD_CANDIDATE),
         "--setenv=P90_CANDIDATE_ROOT=" + str(PROD_CANDIDATE),
+        "--setenv=DEV_TEST_REVIEWED_TOOLING_ROOT=/data/cripta/research/worktrees/devtest-reviewed-tooling",
         "--setenv=DEV_TEST_SANDBOX_WHEELHOUSE=/data/cripta/research/devtest/dev-env-001/wheelhouse",
         "--setenv=DEV_TEST_SANDBOX_TOOLING_VENV=/data/cripta/research/devtest/dev-env-001/tooling-venv",
         "--setenv=DEV_TEST_TRUSTED_LAUNCHER=" + str(TRUSTED_CHILD),
@@ -1270,6 +1271,7 @@ def _candidate_command(
     target: str | None = None,
     run_dir: Path | None = None,
     selected_paths: list[str] | None = None,
+    reviewed_runner_commit: str | None = None,
 ) -> list[str]:
     if PROFILES[profile]["kind"] == "pg16":
         candidate = PROD_CANDIDATE / HISTORICAL
@@ -1290,13 +1292,22 @@ def _candidate_command(
         if profile == "pytest-targeted":
             command.extend(_target_paths(target))
         return [str(TOOLING_VENV / "bin/python"), *command]
-    return [
+    command = [
         str(TOOLING_VENV / "bin/python"),
         str(payload / "operations/infrastructure/p90_causal_candidate_archive_865.py"),
         "--expected-commit", HISTORICAL, "--reviewed-main", reviewed_main,
         "--existing-receipt", PRIOR_RECEIPT,
         "--directed-subject", str(CANDIDATE_PARENT / "runs" / SUBJECT_NAME),
     ]
+    reviewed_root = os.environ.get("DEV_TEST_REVIEWED_TOOLING_ROOT")
+    if reviewed_root:
+        if reviewed_runner_commit is None or not SHA40.fullmatch(reviewed_runner_commit):
+            raise RunnerBlocked("REVIEWED_TOOLING_COMMIT_INVALID")
+        command.extend((
+            "--reviewed-source-root", reviewed_root,
+            "--reviewed-runner-commit", reviewed_runner_commit,
+        ))
+    return command
 
 
 def child(run_id: str) -> int:
@@ -1384,6 +1395,7 @@ def child(run_id: str) -> int:
         return 3
     command = _candidate_command(
         payload, profile, reviewed_main, target, run_dir, selected_paths,
+        manifest["source_commit"],
     )
     env = {
         "PATH": str(TOOLING_VENV / "bin") + ":/usr/bin:/bin", "HOME": str(run_dir / "home"),
@@ -1398,6 +1410,9 @@ def child(run_id: str) -> int:
         "MYPY_CACHE_DIR": str(run_dir / "cache" / "mypy"),
         "XDG_CACHE_HOME": str(run_dir / "cache"),
     }
+    reviewed_tooling_root = os.environ.get("DEV_TEST_REVIEWED_TOOLING_ROOT")
+    if reviewed_tooling_root:
+        env["DEV_TEST_REVIEWED_TOOLING_ROOT"] = reviewed_tooling_root
     (run_dir / "home").mkdir(mode=0o700, exist_ok=True)
     (run_dir / "cache").mkdir(mode=0o700, exist_ok=True)
     manifest["state"] = "RUNNING"
