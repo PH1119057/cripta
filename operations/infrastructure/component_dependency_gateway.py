@@ -538,7 +538,7 @@ def successor_inputs(
          "SUCCESSOR_PRIOR_MANIFEST")
     old_bindings = {name: read_file(backup / name, 0, 0o600) for name in (
         "prior.service", "candidate.service", "prior.prearm", "candidate.prearm",
-        "prior.deploy", "candidate.deploy",
+        "prior.operator", "prior.deploy", "candidate.deploy",
     )}
     prior = old_bindings["candidate.service"]
     prior_prearm = old_bindings["candidate.prearm"]
@@ -588,6 +588,8 @@ def successor_inputs(
     return GatewaySuccessor(plan, old, root, manifest, meta, {
         "prior.service": prior, "candidate.service": candidate,
         "prior.prearm": prior_prearm, "candidate.prearm": candidate_prearm,
+        "prior.operator": read_file(_OLD_OPERATOR, 0, 0o755),
+        "candidate.operator": (root / _WRAPPER).read_bytes(),
         "prior.deploy": prior_deploy, "candidate.deploy": marker,
     }, verify_prior)
 
@@ -652,7 +654,10 @@ def activate_successor_locked(
 
 
 
-_GATEWAY_MEMBERS = ("service", "prearm", "deploy")
+# The protected operator is part of the Gateway identity, not an incidental
+# helper. The V3 marker already seals its digest; keep the physical file in
+# the same CAS/rollback window as the unit, prearm unit and deploy marker.
+_GATEWAY_MEMBERS = ("service", "prearm", "operator", "deploy")
 _GATEWAY_STOP_COMMAND = "GATEWAY_STOP_COMMAND_INTENT"
 _GATEWAY_STOP_VERIFIED = "GATEWAY_STOP_VERIFIED"
 _GATEWAY_MEMBER_INTENT = "GATEWAY_MEMBER_INTENT"
@@ -672,6 +677,7 @@ def _gateway_binding_hashes(bindings: dict[str, bytes]) -> dict[str, dict[str, s
 def _gateway_read_members(gid: int) -> dict[str, bytes]:
     return {"service": stage._unit_file(_OWNER.unit_path),
             "prearm": read_file(_PREARM_UNIT, 0, 0o644),
+            "operator": read_file(_OLD_OPERATOR, 0, 0o755),
             "deploy": read_file(_MARKER, gid, 0o640)}
 
 
@@ -977,10 +983,13 @@ def _resume_gateway_early(
         if member == "service":
             io.switch(to_candidate=new)
         else:
-            need(member in ("prearm", "deploy"), "EARLY_MEMBER")
+            need(member in ("prearm", "operator", "deploy"), "EARLY_MEMBER")
             other = "prior" if new else "candidate"
-            path, group, mode = ((_PREARM_UNIT, 0, 0o644) if member == "prearm"
-                                 else (_MARKER, gid, 0o640))
+            path, group, mode = (
+                (_PREARM_UNIT, 0, 0o644) if member == "prearm" else
+                (_OLD_OPERATOR, 0, 0o755) if member == "operator" else
+                (_MARKER, gid, 0o640)
+            )
             replace(path, bindings[f"{other}.{member}"], selected[member], gid=group, mode=mode)
 
     def manager() -> None:
@@ -1033,6 +1042,7 @@ def _resume_gateway(
              "RESUME_MANAGER_BUSY")
         need(stage._unit_file(_OWNER.unit_path) == bindings[prefix + ".service"]
              and read_file(_PREARM_UNIT, 0, 0o644) == bindings[prefix + ".prearm"]
+             and read_file(_OLD_OPERATOR, 0, 0o755) == bindings[prefix + ".operator"]
              and read_file(_MARKER, gid, 0o640) == bindings[prefix + ".deploy"],
              "RESUME_AUXILIARY_DRIFT")
         if not (accepted or rolled_back):
@@ -1109,6 +1119,7 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
         bindings = successor.bindings
         prior, candidate = bindings["prior.service"], bindings["candidate.service"]
         prior_prearm, candidate_prearm = bindings["prior.prearm"], bindings["candidate.prearm"]
+        prior_operator = bindings["prior.operator"]
         historical, marker = bindings["prior.deploy"], bindings["candidate.deploy"]
         if replay:
             host._protected(journal)
@@ -1185,17 +1196,26 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
             "dashboard_unit_sha256": dep.digest(candidate),
             "prearm_unit_sha256": dep.digest(candidate_prearm),
             "dependency_digest": dependency.name, "retained_deploy_sha256": dep.digest(historical)})
+        bindings = {
+            "prior.service": prior, "candidate.service": candidate,
+            "prior.prearm": prior_prearm, "candidate.prearm": candidate_prearm,
+            "prior.operator": read_file(_OLD_OPERATOR, 0, 0o755),
+            "candidate.operator": (root / _WRAPPER).read_bytes(),
+            "prior.deploy": historical, "candidate.deploy": marker,
+        }
     prior_python = prior_meta["python_sha256"]
     if replay:
         need(stage._unit_file(_OWNER.unit_path) == candidate
              and read_file(_PREARM_UNIT, 0, 0o644) == candidate_prearm
+             and read_file(_OLD_OPERATOR, 0, 0o755) == bindings["candidate.operator"]
              and read_file(_MARKER, gid, 0o640) == marker, "ACCEPTED_BINDINGS")
         loaded(plan, root, dependency, old_python=prior_python)
         probe(root, dependency, _SELF, plan["cohort"], isolated=True, mode="loaded")
         http_sample()
         return "COMPONENT_ALREADY_ACCEPTED"
     need(stage._unit_file(_OWNER.unit_path) == prior
-         and read_file(_PREARM_UNIT, 0, 0o644) == prior_prearm, "PRIOR_UNIT")
+         and read_file(_PREARM_UNIT, 0, 0o644) == prior_prearm
+         and read_file(_OLD_OPERATOR, 0, 0o755) == bindings["prior.operator"], "PRIOR_UNIT")
     initial = loaded(plan, old, prior_dependency, old_python=prior_python)
     need(successor is None or initial["pid"] == prepared_pid, "SUCCESSOR_PREPARED_PID_DRIFT")
     prior_imports = probe(old, prior_dependency, _IMPORT, plan["cohort"], isolated=True)
@@ -1211,7 +1231,11 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
     host._syncdir(backup_root)
     bindings = {"prior.service": prior, "candidate.service": candidate,
                 "prior.prearm": prior_prearm, "candidate.prearm": candidate_prearm,
+                "prior.operator": read_file(_OLD_OPERATOR, 0, 0o755),
+                "candidate.operator": (root / _WRAPPER).read_bytes(),
                 "prior.deploy": historical, "candidate.deploy": marker}
+    prior_operator = bindings["prior.operator"]
+    candidate_operator = bindings["candidate.operator"]
     if successor is not None:
         assert preparation is not None
         bindings["preparation.json"] = preparation
@@ -1261,7 +1285,9 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
         need(loaded(plan, old, prior_dependency, old_python=prior_python) == initial,
              "PRIOR_PROCESS_DRIFT")
         need(read_file(_MARKER, gid, 0o640) == historical
-             and read_file(_PREARM_UNIT, 0, 0o644) == prior_prearm, "PRIOR_AUXILIARY")
+             and read_file(_PREARM_UNIT, 0, 0o644) == prior_prearm
+             and read_file(_OLD_OPERATOR, 0, 0o755) == prior_operator,
+             "PRIOR_AUXILIARY")
         neighbor_check(neighbors)
         return neighbors
 
@@ -1316,6 +1342,8 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
         neighbor_check(neighbors)
         need(read_file(_PREARM_UNIT, 0, 0o644) == (
                 candidate_prearm if selected else prior_prearm)
+             and read_file(_OLD_OPERATOR, 0, 0o755) == (
+                 candidate_operator if selected else prior_operator)
              and read_file(_MARKER, gid, 0o640) == (marker if selected else historical),
              "AUXILIARY_SCOPE")
         deadline = time.monotonic() + 15
@@ -1406,8 +1434,11 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
                     if member == "service":
                         super(GatewayDependencyBindings, self).switch(to_candidate=to_candidate)
                     else:
-                        path, group, mode = ((_PREARM_UNIT, 0, 0o644) if member == "prearm"
-                                             else (_MARKER, gid, 0o640))
+                        path, group, mode = (
+                            (_PREARM_UNIT, 0, 0o644) if member == "prearm" else
+                            (_OLD_OPERATOR, 0, 0o755) if member == "operator" else
+                            (_MARKER, gid, 0o640)
+                        )
                         replace(path, bindings[f"{other}.{member}"],
                                 members[member], gid=group, mode=mode)
 
@@ -1421,6 +1452,7 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
             stopped()
             for name, path, before, after, group, mode in (
                 ("PREARM", _PREARM_UNIT, prior_prearm, candidate_prearm, 0, 0o644),
+                ("OPERATOR", _OLD_OPERATOR, prior_operator, candidate_operator, 0, 0o755),
                 ("DEPLOY", _MARKER, historical, marker, gid, 0o640),
             ):
                 record("GATEWAY_AUXILIARY_INTENT", member=name, candidate=to_candidate)

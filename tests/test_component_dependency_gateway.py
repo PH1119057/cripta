@@ -147,10 +147,11 @@ def test_gateway_resume_never_restarts_and_preserves_auxiliaries(monkeypatch, tm
     saved = {"neighbors": neighbors, "prearm": {}, "http": {"ok": True},
              "prior_process": {"pid": 101}}
     bindings = {"candidate.service": b"unit", "candidate.prearm": b"prearm",
-                "candidate.deploy": b"deploy"}
+                "candidate.operator": b"operator", "candidate.deploy": b"deploy"}
     monkeypatch.setattr(adapter.stage, "_unit_file", Mock(return_value=b"unit"))
     monkeypatch.setattr(adapter, "read_file", Mock(side_effect=lambda p, *_: (
-        b"prearm" if p == adapter._PREARM_UNIT else b"deploy"
+        b"prearm" if p == adapter._PREARM_UNIT else
+        b"operator" if p == adapter._OLD_OPERATOR else b"deploy"
     )))
     monkeypatch.setattr(adapter, "prearm_state", Mock(return_value={}))
     monkeypatch.setattr(adapter.host, "_neighbor_unit", Mock(side_effect=neighbors.__getitem__))
@@ -357,7 +358,9 @@ def test_gateway_rollback_from_partially_switched_stopped_predecessor(count):
     assert adapter._gateway_early_route(events, hashes=hashes) == (False, rollback[:count])
     selected = {m: bindings[f"{after}.{m}"] for m in adapter._GATEWAY_MEMBERS}
     actual = {"service": bindings["candidate.service"],
-              "prearm": bindings["prior.prearm"], "deploy": bindings["prior.deploy"]}
+              "prearm": bindings["prior.prearm"],
+              "operator": bindings["prior.operator"],
+              "deploy": bindings["prior.deploy"]}
     for row in rollback[:count]:
         if row["phase"] == adapter._GATEWAY_MEMBER_VERIFIED:
             actual[row["member"]] = selected[row["member"]]
@@ -448,7 +451,10 @@ def test_gateway_early_adapter_reuses_existing_actuator(monkeypatch, tmp_path, d
     monkeypatch.setattr(adapter, "FullUnitComponentBindings", Mock(return_value=io))
 
     def replace(path, prior, candidate, **kwargs):
-        member = "prearm" if path == adapter._PREARM_UNIT else "deploy"
+        member = (
+            "prearm" if path == adapter._PREARM_UNIT else
+            "operator" if path == adapter._OLD_OPERATOR else "deploy"
+        )
         assert actual[member] == prior
         actual[member] = candidate
 
