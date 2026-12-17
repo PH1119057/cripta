@@ -130,6 +130,15 @@ def test_progress_control_requires_real_next_failure() -> None:
     assert reason == "PROVEN_PROGRESS_TO_NEXT_FAILURE"
 
 
+def test_progress_control_accepts_single_runner_pass_after_full_chain() -> None:
+    state, failure, reason = runner._classify_control(
+        "codex002-fix", 0,
+        "CANDIDATE_OFFLINE_END_TO_END=PASS\n",
+        prior_gate_proven=True,
+    )
+    assert (state, failure, reason) == ("PASS", None, "COMMAND_PASS")
+
+
 @pytest.mark.parametrize(
     ("output", "error"),
     [

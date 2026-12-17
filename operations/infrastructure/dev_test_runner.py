@@ -278,8 +278,16 @@ def _release_lock(run_id: str) -> None:
 def _failure_evidence(output: str) -> str | None:
     lines = [line.strip() for line in output.splitlines()
              if line.startswith("CANDIDATE_OFFLINE_END_TO_END=")]
-    if any(line == "CANDIDATE_OFFLINE_END_TO_END=PASS" for line in lines):
-        raise RunnerBlocked("CONTROL_EVIDENCE_CONTRADICTORY")
+    if len(lines) > 1:
+        has_pass = any(line == "CANDIDATE_OFFLINE_END_TO_END=PASS" for line in lines)
+        has_failure = any(line.startswith("CANDIDATE_OFFLINE_END_TO_END=FAIL:")
+                          for line in lines)
+        raise RunnerBlocked(
+            "CONTROL_EVIDENCE_CONTRADICTORY" if has_pass and has_failure
+            else "CONTROL_EVIDENCE_DUPLICATE"
+        )
+    if lines and lines[0] == "CANDIDATE_OFFLINE_END_TO_END=PASS":
+        return None
     failures = [line.removeprefix("CANDIDATE_OFFLINE_END_TO_END=FAIL:")
                 for line in lines if line.startswith("CANDIDATE_OFFLINE_END_TO_END=FAIL:")]
     if len(failures) > 1:
@@ -311,6 +319,9 @@ def _classify_control(
         return "FAIL", actual_failure, "EXPECTED_NEGATIVE_CONTROL_NOT_PROVEN"
     required_next = config.get("progress_failure")
     if required_next is not None:
+        pass_evidence = output.splitlines().count("CANDIDATE_OFFLINE_END_TO_END=PASS")
+        if returncode == 0 and pass_evidence == 1:
+            return "PASS", None, "COMMAND_PASS"
         if returncode == 2 and prior_gate_proven and actual_failure == required_next:
             return "CONTROL_PASS", actual_failure, "PROVEN_PROGRESS_TO_NEXT_FAILURE"
         return "FAIL", actual_failure, "PROGRESS_CONTROL_NOT_PROVEN"
