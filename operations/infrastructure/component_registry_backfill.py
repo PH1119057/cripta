@@ -3073,6 +3073,20 @@ def _special_successor_artifact(
         unit = bindings["candidate.service"]
         gid = grp.getgrnam("cripta").gr_gid
         chosen = {key: bindings[prefix + "." + key] for key in ("service", "prearm", "deploy")}
+        candidate_operator = bindings["candidate.operator"]
+        marker = gateway.unseal(chosen["deploy"])
+        need(marker["operator_sha256"] == digest(candidate_operator),
+             "SPECIAL_SUCCESSOR_GATEWAY_OPERATOR")
+        legacy_operator_missing = not (
+            (backup / "candidate.operator").exists()
+            or (backup / "candidate.operator").is_symlink()
+        )
+        chosen = gateway._gateway_registry_members(
+            gateway._gateway_read_members(gid),
+            {**chosen, "operator": candidate_operator},
+            legacy_prior_operator_sha256=package.legacy_prior_operator_sha256,
+            legacy_candidate_operator_missing=legacy_operator_missing,
+        )
         need(meta["manifest_sha256"] == digest(manifest)
              and gateway._gateway_read_members(gid) == chosen, "SPECIAL_SUCCESSOR_GATEWAY_BINDING")
         policy, fields = gateway._gateway_manager_policy()
@@ -3087,7 +3101,15 @@ def _special_successor_artifact(
         selected.selection, selected.prepared, receipt, manifest=manifest, candidate_unit=unit,
         prior_pid=prepared["prior_pid"], prior_pids=prior_pids,
     )
-    _verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
+    if component == "GATEWAY":
+        gateway._verify_gateway_rollback_checkpoint(
+            backup, proof, {**bindings, "preparation.json": receipt},
+            legacy_missing_member=("candidate.operator" if legacy_operator_missing else None),
+            legacy_missing_sha256=(digest(bindings["candidate.operator"])
+                                  if legacy_operator_missing else None),
+        )
+    else:
+        _verify_rollback_checkpoint(backup, proof, {**bindings, "preparation.json": receipt})
     need(_special_successor_process_identities_match(
              identities, selected.terminal["registry_processes"],
              observation_only=observation_only),
