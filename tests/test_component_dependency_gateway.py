@@ -96,10 +96,6 @@ def test_legacy_predecessor_operator_is_repaired_only_by_prepare(monkeypatch, tm
     operator = b"#!/bin/sh\nexit 0\n"
     backup = tmp_path / "backup"
     backup.mkdir()
-    prior_deploy = adapter.seal({
-        "schema": "CRIPTA_GATEWAY_DEPENDENCY_DEPLOY_V3",
-        "operator_sha256": adapter.dep.digest(operator),
-    })
 
     def read(path, *_args, **_kwargs):
         return operator if path == adapter._OLD_OPERATOR else path.read_bytes()
@@ -112,21 +108,17 @@ def test_legacy_predecessor_operator_is_repaired_only_by_prepare(monkeypatch, tm
     def syncdir(_path):
         return None
 
-    def git(*_args):
-        return operator
-
     monkeypatch.setattr(adapter.host, "_write", write)
     monkeypatch.setattr(adapter.host, "_syncdir", syncdir)
 
     assert adapter._prior_operator_binding(
-        backup, "a" * 40, prior_deploy, git, allow_stage=True,
+        backup, allow_stage=True,
     ) == operator
     assert (backup / "prior.operator").read_bytes() == operator
 
     with pytest.raises(RuntimeError, match="LEGACY_PRIOR_OPERATOR_REPAIR_SCOPE"):
         adapter._prior_operator_binding(
-            tmp_path / "activation-backup", "a" * 40, prior_deploy, git,
-            allow_stage=False,
+            tmp_path / "activation-backup", allow_stage=False,
         )
 
 
