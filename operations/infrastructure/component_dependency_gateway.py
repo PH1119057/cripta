@@ -707,7 +707,8 @@ def prepare_successor_locked(
 
 def activate_successor_locked(
     raw: bytes, selection: dict[str, Any], prepared: bytes, *,
-    reviewed_main: str, git_bytes: Callable[..., bytes], source_check: Callable[[], None],
+    reviewed_main: str, request_reviewed_main: str | None = None,
+    git_bytes: Callable[..., bytes], source_check: Callable[[], None],
     state_root: Path, backup_root: Path, dependency: Path,
     compatibility_check: Callable[[str, str, str], None],
 ) -> str:
@@ -723,6 +724,7 @@ def activate_successor_locked(
     )
     return bind_locked(
         raw, reviewed_main=reviewed_main, git_bytes=git_bytes, source_check=source_check,
+        request_reviewed_main=request_reviewed_main,
         state_root=state_root, backup_root=backup_root, dependency=dependency,
         successor=package, preparation=receipt, prepared_pid=pid,
         compatibility_check=compatibility_check,
@@ -1169,6 +1171,7 @@ def _resume_gateway(
 
 
 def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., bytes],
+                request_reviewed_main: str | None = None,
                 source_check: Callable[[], None], state_root: Path, backup_root: Path,
                 dependency: Path, successor: GatewaySuccessor | None = None,
                 preparation: bytes | None = None, prepared_pid: int | None = None,
@@ -1179,6 +1182,7 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
     releases = stage._COMPONENTS / "gateway/releases"
     old, root = releases / plan["prior_commit"], releases / plan["source_commit"]
     key = dep.digest(raw)
+    request_main = request_reviewed_main or reviewed_main
     prefix = "dependency-bind-" if successor is None else "successor-activation-"
     journal = state_root / (prefix + key + ".jsonl")
     backup = backup_root / (prefix + key)
@@ -1204,7 +1208,7 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
             events = [json.loads(line) for line in journal_raw.splitlines()]
             need(journal_raw.endswith(b"\n") and bool(events)
                  and events[0]["request_sha256"] == key
-                 and events[0]["reviewed_main"] == reviewed_main, "RECONCILE_REQUIRED")
+                 and events[0]["reviewed_main"] == request_main, "RECONCILE_REQUIRED")
             proof = read_file(backup / "manifest.json", 0, 0o600, events[0]["manifest_sha256"])
             proof_row = json.loads(proof)
             need(proof_row["manifest_sha256"] == dep.digest(manifest)
@@ -1322,7 +1326,7 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
         _gateway_manager_matches(fields, _gateway_read_members(gid))
         boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     hashes = _gateway_binding_hashes(bindings)
-    proof = dep.canonical({"request_sha256": key, "reviewed_main": reviewed_main,
+    proof = dep.canonical({"request_sha256": key, "reviewed_main": request_main,
         "prior_process": initial, "source_commit": root.name, "dependency_digest": dependency.name,
         "manifest_sha256": dep.digest(manifest), "imports": prior_imports,
         "http": prior_http, "prearm": prearm, "neighbors": neighbors, "migrations": "NONE",
@@ -1335,7 +1339,7 @@ def bind_locked(raw: bytes, *, reviewed_main: str, git_bytes: Callable[..., byte
     host._syncdir(backup)
     host._verify_rollback_checkpoint(backup, proof, bindings)
     host._write(journal, dep.canonical({"phase": "ADMISSION", "request_sha256": key,
-        "reviewed_main": reviewed_main, "manifest_sha256": dep.digest(proof)}) + b"\n", 0, 0o600)
+        "reviewed_main": request_main, "manifest_sha256": dep.digest(proof)}) + b"\n", 0, 0o600)
     host._syncdir(state_root)
 
     ledger: list[dict[str, Any]] = [{"phase": "ADMISSION"}]

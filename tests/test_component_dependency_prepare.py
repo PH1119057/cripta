@@ -5630,6 +5630,54 @@ def test_preinitial_successor_uses_only_fixed_locked_admission(tmp_path, monkeyp
     normal.assert_not_called()
 
 
+def test_activation_recovery_uses_execution_identity_for_registry_loader(
+    tmp_path, monkeypatch,
+):
+    """A retained old claim must not load registry modules from its old tree."""
+    selection, prepared, _ = _activation_fixture()
+    selection["component"] = "GATEWAY"
+    raw = stage.dep.canonical(selection)
+    execution_main, request_main = "a" * 40, "b" * 40
+    plan = {"component": "GATEWAY", "dependency_digest": "d" * 64}
+    lock = tmp_path / "lock"
+    lock.touch()
+    state, backup = tmp_path / "state", tmp_path / "backup"
+    state.mkdir()
+    backup.mkdir()
+
+    monkeypatch.setattr(stage.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(host, "_protected", lambda path, **kw: path.stat())
+    monkeypatch.setattr(stage, "_selected_successor_preparation", Mock(
+        return_value=(selection, prepared),
+    ))
+    monkeypatch.setattr(stage, "_successor_request", Mock(return_value=plan))
+    monkeypatch.setattr(stage, "_verify_binding_dependency", Mock(return_value=tmp_path))
+    monkeypatch.setattr(host, "_registry_transition_required", Mock(return_value=True))
+    registry = Mock(return_value="COMPONENT_RUNTIME_ACCEPTED")
+    monkeypatch.setattr(host, "_run_registry_successor_locked", registry)
+
+    def git_bytes(command, *args):
+        if command == "show":
+            return raw
+        if command == "merge-base":
+            return b""
+        raise AssertionError((command, args))
+
+    identity_token = host._JOB_ACTIVATION_REQUEST_REVIEWED_MAIN.set(request_main)
+    try:
+        assert stage.activate_sealed_successor(
+            raw, reviewed_main=execution_main, git_bytes=git_bytes,
+            source_check=Mock(), state_root=state, backup_root=backup, lock_path=lock,
+            registry_evidence=object(),
+        ) == "COMPONENT_RUNTIME_ACCEPTED"
+    finally:
+        host._JOB_ACTIVATION_REQUEST_REVIEWED_MAIN.reset(identity_token)
+
+    assert registry.call_args.kwargs["reviewed_main"] == execution_main
+    assert registry.call_args.kwargs["request_reviewed_main"] == request_main
+    assert registry.call_args.kwargs["source_check"] is not None
+
+
 def test_job_owner_vocabulary_matches_existing_registered_physical_scope():
     from component_release_job import REGISTERED_COMPONENTS
 
