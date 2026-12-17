@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -47,7 +48,10 @@ else:
     CANDIDATE_PARENT = _TESTENVS / "p90_causal_candidate_865"
     WHEELHOUSE = ROOT / "wheelhouse"
 LOCK = ROOT / ".runner.lock"
-TRUSTED = Path("/usr/local/libexec/cripta-devtest-launcher")
+TRUSTED = Path(os.environ.get(
+    "DEV_TEST_TRUSTED_LAUNCHER", "/usr/local/libexec/cripta-devtest-launcher"
+))
+TRUSTED_CHILD = Path(os.environ.get("DEV_TEST_TRUSTED_LAUNCHER_CHILD", str(TRUSTED)))
 ACTOR = 107
 GROUP = 109
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
@@ -275,11 +279,24 @@ def _classify_control(
 def _root_only() -> None:
     if os.geteuid() != 0:
         raise RunnerBlocked("TRUSTED_LAUNCHER_ROOT_REQUIRED")
+    _validate_trusted_launcher(TRUSTED)
 
 
 def _actor_only() -> None:
     if os.geteuid() != ACTOR:
         raise RunnerBlocked("DEV_TEST_ACTOR_MISMATCH")
+    _validate_trusted_launcher(TRUSTED)
+
+
+def _validate_trusted_launcher(path: Path) -> None:
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise RunnerBlocked("TRUSTED_LAUNCHER_UNAVAILABLE") from exc
+    if path.is_symlink() or not stat.S_ISREG(info.st_mode):
+        raise RunnerBlocked("TRUSTED_LAUNCHER_NOT_REGULAR")
+    if info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o755:
+        raise RunnerBlocked("TRUSTED_LAUNCHER_IDENTITY_INVALID")
 
 
 def _safe_run_id(value: str) -> None:
@@ -812,6 +829,7 @@ def launch(
         "--setenv=DEV_TEST_SANDBOX_CANDIDATE=" + str(PROD_CANDIDATE),
         "--setenv=DEV_TEST_SANDBOX_WHEELHOUSE=/data/cripta/research/devtest/dev-env-001/wheelhouse",
         "--setenv=DEV_TEST_SANDBOX_TOOLING_VENV=/data/cripta/research/devtest/dev-env-001/tooling-venv",
+        "--setenv=DEV_TEST_TRUSTED_LAUNCHER=" + str(TRUSTED_CHILD),
     ))
     command.extend((str(TRUSTED), "child", "--run-id", run_id))
     result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=30)
