@@ -2877,7 +2877,7 @@ def test_gateway_preparation_is_the_current_reviewed_request():
         "schema_version": 6,
         "operation": "PREPARE_SEALED_SUCCESSOR",
         "component": "GATEWAY",
-        "source_commit": "c15c2343cd64cf07638421c12413448a04c148c1",
+        "source_commit": "9a4ab718ef4e94ca3df5cb3554744085d88c2122",
         "baseline_commit": "aab0fa1bdf0adfa1d12c6c8b882045ce7508dfcb",
         "dependency_digest": (
             "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21"
