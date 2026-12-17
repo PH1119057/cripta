@@ -28,6 +28,18 @@
     {
       "status": "APPROVED",
       "artifact": {
+        "publication": "39228134d31aeb991a8dadf7403fe93907d7993f",
+        "prepare_request_sha256": "859d0b1080ba2ca8f535c2210fa405f50a28b794d286b054b4a0d295f7d03260",
+        "component": "GATEWAY",
+        "source_commit": "9a4ab718ef4e94ca3df5cb3554744085d88c2122",
+        "baseline_commit": "aab0fa1bdf0adfa1d12c6c8b882045ce7508dfcb",
+        "dependency_digest": "4b621e9ba73488a49ffad35ef46d6a8d1655e617d1718f65899726ae51d20d21",
+        "prior_manifest_sha256": "eaa317a29475f27e1952980923871f3808f48817c4bf74a965a445ed6cc7779c"
+      }
+    },
+    {
+      "status": "APPROVED",
+      "artifact": {
         "publication": "b5625cc438c178021150784afac0fe7155d1f18a",
         "prepare_request_sha256": "06c48576803fd1e3213a84aa29f121b28ee72240adad52b9c37b3fc61d74ae5b",
         "component": "EXIT",
