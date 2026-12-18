@@ -20,6 +20,7 @@ from bybit_workbench.strategy_monitor.engine import (
     calculate,
     run_scope,
 )
+from bybit_workbench.strategy_monitor.native_publication import load_native_delta
 from bybit_workbench.strategy_monitor.postgres import (
     load_active_card_rows,
     load_catalogue,
@@ -223,15 +224,37 @@ def test_publish_reconcile_and_withdraw() -> None:
                     source_session_id,market_source_id,producer_release_commit,state,subscribed_at
                 ) VALUES (%s,%s,%s,'ACTIVE',%s)
             """, (session, source, "a"*40, old_at))
+            # Real source-journal shape, synthetic values on disposable PG only.
+            for index, traded_at in enumerate((old_at, now, now)):
+                ident = prefix + f"-native-{index}"
+                admin.execute("""
+                    INSERT INTO analytics.native_public_trade_events(
+                        market_source_id,instrument_id,external_symbol,exchange_sequence,
+                        exec_id,event_at,price,quantity,taker_side,source_transport,
+                        producer_release_commit
+                    ) VALUES (%s,%s,'AAA',10,%s,%s,42.5,1,'Buy',
+                              'BYBIT_WS_PUBLIC_TRADE',%s)
+                """, (source, instrument, ident, traded_at, "a"*40))
+                admin.execute("""
+                    INSERT INTO analytics.native_public_trade_source_events(
+                        source_session_id,frame_number,frame_index,market_source_id,
+                        instrument_id,external_symbol,exchange_sequence,exec_id,event_at,accepted_at
+                    ) VALUES (%s,1,%s,%s,%s,'AAA',10,%s,%s,%s)
+                """, (session, index, source, instrument, ident, traded_at, traded_at))
             publications: list[int] = []
-            for event_at in (old_at, now):
+            for index, event_at in ((0, old_at), (2, now)):
+                refs = canonical_json({"AAA": {
+                    "instrument_id": instrument, "frame_number": 1, "frame_index": index,
+                    "exchange_sequence": 10, "exec_id": prefix + f"-native-{index}",
+                    "event_at": event_at.isoformat(), "accepted_at": event_at.isoformat(),
+                }})
                 publication = admin.execute("""
                     INSERT INTO analytics.market_publications(
                         market_source_id,source_session_id,producer_release_commit,as_of_second,
                         native_watermarks,closed_candle_watermarks,field_coverage,publication_status
-                    ) VALUES (%s,%s,%s,%s,'{}','{}','{}','WATERMARKS_ONLY')
+                    ) VALUES (%s,%s,%s,%s,%s::jsonb,'{}','{}','WATERMARKS_ONLY')
                     RETURNING publication_id
-                """, (source, session, "a"*40, event_at)).fetchone()
+                """, (source, session, "a"*40, event_at, refs)).fetchone()
                 assert publication is not None
                 publications.append(publication[0])
             def algorithm(
@@ -247,6 +270,15 @@ def test_publish_reconcile_and_withdraw() -> None:
             assert prefix + "-incomplete" in discovery.blocked_activations
             scope = discovered[activation_id]
             key = scope.key
+            native_pub, native_trades = load_native_delta(
+                runtime, key, publication_id=publications[1],
+                accepted_commits=frozenset({"a"*40}),
+            )
+            assert native_pub.publication_id == publications[1]
+            assert [t.mark.exec_id for t in native_trades] == [
+                prefix + "-native-1", prefix + "-native-2",
+            ]
+            assert native_trades[0].event_id != native_trades[1].event_id
             store = PostgresCheckpointStore(runtime)
             first = MarketFrame(source, instrument, publications[0], None, "old-event",
                                 old_at, True, (InputFact(compiled.demands[0], old_at,
