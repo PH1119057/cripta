@@ -70,6 +70,7 @@ def _prepare(
         scopes.append(Scope.from_plan(
             value, raw.event_id, plan, source_id=matches[0].source_id,
             instrument_id=matches[0].instrument_id, symbol=symbol, validity_seconds=validity,
+            anchor_data_type_id=matches[0].data_type_id, anchor_grain=matches[0].grain,
         ))
     if not scopes:
         raise ContractError("no compute scopes")

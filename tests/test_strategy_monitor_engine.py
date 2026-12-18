@@ -25,7 +25,8 @@ DEMAND = DataDemand(
     "closed_candle.v1", "source", "instrument", "AAA", "5m", 48, 60, "closed", "original",
 )
 KEY = ScopeKey("a", 1, "strategy", "1", "fp", "plan", "source", "instrument", "AAA")
-SCOPE = Scope(KEY, "test.v1", POLICY, (DEMAND,), frozenset({TradeDirection.LONG}), 30)
+SCOPE = Scope(KEY, "test.v1", POLICY, (DEMAND,), frozenset({TradeDirection.LONG}), 30,
+              DEMAND.data_type_id, DEMAND.grain)
 FRAME = MarketFrame("source", "instrument", 100, None, "original-1", NOW, True, (
     InputFact(DEMAND, NOW, 48, True, POLICY),
 ))

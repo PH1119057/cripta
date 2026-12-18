@@ -188,6 +188,23 @@ def test_publish_reconcile_and_withdraw() -> None:
                     'strategy_monitor.data_type_grains','INSERT')
             """).fetchone() == (False, False)
 
+            # SM-04 inventory retains independent owners and blocks withdrawal
+            # when an active manifest is incomplete.
+            assert runtime.execute("""
+                SELECT owner_kind,owner_id FROM market_source.current_demands
+                WHERE owner_id LIKE %s ORDER BY owner_id
+            """, (prefix + "%",)).fetchall() == [
+                ("STRATEGY", activation_id), ("STRATEGY", prefix + "-second"),
+            ]
+            assert runtime.execute("""
+                SELECT owner_kind,owner_id FROM market_source.demand_inventory_blockers
+                WHERE owner_id LIKE %s
+            """, (prefix + "%",)).fetchall() == [("STRATEGY", prefix + "-incomplete")]
+            assert runtime.execute("""
+                SELECT has_table_privilege(current_user,
+                    'market_source.position_demands','UPDATE')
+            """).fetchone() == (False,)
+
             # SM-03 uses the same scoped demand contract. Synthetic public
             # publications and deterministic test algorithm; no Exchange.
             plan, _ = materialize_plans(card, active)

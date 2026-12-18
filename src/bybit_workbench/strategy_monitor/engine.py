@@ -34,11 +34,14 @@ class Scope:
     demands: tuple[DataDemand, ...]
     directions: frozenset[TradeDirection]
     validity_seconds: int
+    anchor_data_type_id: str
+    anchor_grain: str
 
     @classmethod
     def from_plan(
         cls, value: DemandSet, event_id: int, plan: EntryPlan, *,
         source_id: str, instrument_id: str, symbol: str, validity_seconds: int,
+        anchor_data_type_id: str, anchor_grain: str,
     ) -> Scope:
         if (
             type(event_id) is not int or event_id <= 0
@@ -55,7 +58,9 @@ class Scope:
             raise ContractError("invalid strategy monitor scope/plan identity")
         demands = tuple(d for d in value.demands if d.symbol == symbol)
         if not any(
-            d.source_id == source_id and d.instrument_id == instrument_id for d in demands
+            d.source_id == source_id and d.instrument_id == instrument_id
+            and d.data_type_id == anchor_data_type_id and d.grain == anchor_grain
+            for d in demands
         ):
             raise ContractError("anchor instrument not demanded")
         return cls(
@@ -63,7 +68,7 @@ class Scope:
                      value.card_fingerprint, plan.entry_plan_fingerprint,
                      source_id, instrument_id, symbol),
             value.algorithm_id, value.parameters, demands, frozenset(plan.directions),
-            validity_seconds,
+            validity_seconds, anchor_data_type_id, anchor_grain,
         )
 
 
