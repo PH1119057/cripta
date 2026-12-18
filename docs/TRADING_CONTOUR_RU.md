@@ -1,8 +1,10 @@
 # CRIPTA — торговый контур: STRATEGY / ENTRY / EXIT / EXECUTION
 
-**Версия:** 3.13
-**Дата:** 2026-12-12
+**Версия:** 3.14
+**Дата:** 2026-12-18
 **Статус:** активный канонический контракт торгового контура
+
+**Целевой interaction contract (OWNER DECISION 2026-12-18):** ARCH §62 владеет новым PostgreSQL-only контуром. Strategy Monitor вычисляет и публикует EntryCandidateFact; Entry сохраняет StrategySignal/attempt/admission/execution-request. Exit сохраняет exact immutable ExitPlan и OPEN obligations, Execution — единственный private Exchange owner. Legacy описания физических Gateway/Observer/Private Runtime/Supervisor/IPC здесь применяются только к существующему runtime и rollback до проверенной миграции. Торговая семантика, действующие карточки, safety и financial gates не отменяются.
 
 Этот документ объединяет правила четырёх связанных частей торгового контура:
 Strategy, Entry, Exit и Execution. Верхняя архитектура определяется

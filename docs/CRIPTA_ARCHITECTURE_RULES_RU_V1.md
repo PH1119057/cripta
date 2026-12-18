@@ -1,8 +1,10 @@
 # CRIPTA — верхние архитектурные правила
 
-**Версия:** 3.23
-**Дата:** 2026-12-15
+**Версия:** 3.24
+**Дата:** 2026-12-18
 **Статус:** верхний канонический архитектурный контракт
+
+**Целевой контракт после OWNER DECISION 2026-12-18:** §62 определяет новую физическую архитектуру взаимодействия пяти торговых компонентов. Прежние описания MAYAK/Dispatcher/Observer/Gateway/IPC и их release topology ниже относятся к действующей legacy-реализации и rollback, а не к обязательным зависимостям целевого контура. Торговая семантика, safety и финансовые gates сохраняются; изменение канона не доказывает миграцию.
 
 Этот документ определяет верхнюю архитектуру и межслойные запреты.
 Детали каждого слоя находятся в активных документах из
@@ -2539,3 +2541,116 @@ It does not waive full recovery proof where the actual operation changes
 or deletes protected facts, performs a wide cluster rewrite or DEV §49
 cold-copy/rebuild. No existing financial/Exchange safety or ARM gate is
 relaxed. Seven-day storage stability remains required under §48.3.
+
+## 62. PostgreSQL-only trading component architecture — OWNER DECISION 2026-12-18 (#865)
+
+Источники решения: Issue #865 comments 7842655430 (SM-01 discovery) и
+7842721222 (owner clarification). Целевой контур — пять логических runtime
+компонентов, не пять новых уровней торговой семантики. §1 является прежней
+концептуальной классификацией ответственности и не предписывает физические
+процессы в этом целевом контуре. Для target interaction §62 имеет приоритет
+над прежними физическими связями §§9, 50–60 и routed docs; старые контракты
+сохраняются как legacy migration/rollback evidence, не как target requirements.
+
+### 62.1 Владельцы и транспорт
+
+| Owner | Вход через PostgreSQL | Выход через PostgreSQL |
+|---|---|---|
+| MarketSource | Требования к market facts, включая незакрытые обязательства | История, текущие market facts, provenance, coverage, source state |
+| Strategy Monitor | Активные versioned StrategyCard, Activation, immutable планы, необходимые market facts | Требования к данным, EntryCandidateFact, causal checkpoint, scoped input/output state |
+| Entry | EntryCandidateFact, планы, account/position/authorization state | StrategySignal, attempt, admission decision, idempotent execution request |
+| Exit | OPEN StrategyPosition, immutable ExitPlan, signed protection/account facts, market facts | ExitDecision, idempotent execution request, удерживаемые OPEN obligations |
+| Execution | Разрешённые Entry/Exit requests, authorization и ownership | Signed private account/order/fill/position/protection facts, request outcome, reconciliation state |
+
+MarketSource получает только утверждённые public данные от Bybit; Execution
+является единственным authenticated private Exchange owner. Другие
+компоненты не обращаются к Bybit. Между компонентами — исключительно
+PostgreSQL, включая health/status; ни прямых вызовов, ни IPC, ни обязательных
+status.json, ни AppServer/Gateway/Supervisor. Количество физических инстансов
+определяется scoped account isolation и deployment, а не количеством Strategy.
+PostgreSQL, Release Controller, sysadmin/backup/management infrastructure
+не являются дополнительными торговыми decision components. 
+
+### 62.2 Strategy Monitor: универсальное вычисление
+StrategyCard остаётся immutable, с owner-approved version/fingerprint;
+StrategyActivation — самостоятельное mutable состояние. Materializer
+публикует immutable EntryPlan/ExitPlan без скрытых числовых defaults.
+Strategy Monitor автоматически читает active bundles; параметры конкретной
+Strategy, включая universe, direction, lookback, geometry и freshness
+requirements, берутся из карточки/материализованного плана. В исходном коде
+только reusable algorithms, не списки P90, MAIN/SUB, монет или параметров
+конкретных стратегий. Новый экземпляр поддерживаемого алгоритма не требует
+изменения кода; неизвестная/неполная конфигурация блокирует affected scope.
+
+Каждое требование описывает точный тип и identity данных, source/instrument,
+timeframe/event grain, coverage/lookback/seed, freshness, causal anchor,
+provenance и потребителя. MarketSource объединяет требования по
+канонической physical identity, использует сохранённую историю, догружает
+доказанные пробелы, поддерживает обновление и прекращает сбор только после
+отсутствия всех active и outstanding obligations. Retention и immutable
+audit остаются отдельными контрактами; деактивация не означает DELETE.
+
+EntryCandidateFact — нормализованный, causal, versioned факт точки входа
+с точной identity Strategy/Activation/EntryPlan, market publication/event
+identity, временем события и validity; атомарно связан с durable checkpoint,
+одно событие не публикуется повторно как новый кандидат. Не является
+StrategySignal/EntryDecision/order/ARM. Entry сохраняет ownership финального
+StrategySignal и admission; независимые стратегии не арбитрируются.
+Истёкший кандидат допускается только в audit/replay, не в новый request.
+
+INPUT_OK и OUTPUT_OK — независимые scope-specific state contracts.
+Отсутствие нового кандидата при доказанно завершённом вычислении не является
+output failure. Неизвестность, gap, stale input и invalid config
+suppress affected candidates без остановки процесса; при восстановлении
+продолжение с exact cursor автоматически. Ошибка одной Strategy не
+откатывает независимо подтверждённую другую. Unknown commit/outcome требует
+reconciliation до повторной записи; повреждённые/непроверенные данные не
+выдаются за READY, no silent fallback.
+
+### 62.3 Сохранение обязательных capabilities при удалении legacy owners
+
+| Legacy obligation | Target owner / contract |
+|---|---|
+| Observer computation, causal cursor, original event identity | Strategy Monitor / DB candidate + checkpoint, no duplicate identity |
+| Market history, native identity/continuity, R09/R10/R11 source facts | MarketSource / original persisted facts & coverage; no fabricated seq |
+| Private Runtime signed proof, account generation and private order/fill/recovery | Execution / credential-bound signed DB fact with freshness, exact account/connector/fill identity |
+| Gateway readiness / OWNER authorization preservation | Entry and Execution separately validate scoped persisted readiness + existing authenticated owner authorization; no self-ARM |
+| Position/Lifecycle Supervisor recovery and OPEN protection | Exit owns position decision/recovery, Execution verifies actual exchange protection/reconciles mutation; DB state and durable incidents |
+| AppServer/UI/read-model | Not required for target trading runtime; optional future presentation only, cannot own trading decisions |
+| Observer/Lifecycle health/status | Each owner publishes its own independent DB state, scoped typed failures and durable incident delivery |
+
+This is an obligation assignment, NOT evidence of implementation or of
+permission to decommission. Signed OPEN positions retain original immutable
+ExitPlan and protection until confirmed final close, even if activation or
+MarketSource/Monitor has failed. Required Exchange protection, account
+isolation, exactly-once logical request, unknown outcome reconciliation,
+OWNER ARM/DISARM and mandatory incident delivery must be tested before
+affected legacy owner ceases. Operator authorization remains an independent
+authenticated control action, never inferred from DB health or restart.
+
+### 62.4 Transition, acceptance and boundaries
+
+SM-01–SM-07 is one causal CORE roadmap. SM-01: actual current source/card
+and obligation inventory, this architecture and exact DB contract map.
+SM-02: reusable strategy/data-demand catalogue + migrations. SM-03:
+independent Monitor. SM-04: MarketSource contract union and history/coverage.
+SM-05: migrate the two current strategies with identical-market-data parity.
+SM-06: independent compute/recovery, shared data, deactivation, signal
+freshness/identity/admission, OPEN obligation and no-order end-to-end proof.
+SM-07: verified target cutover and controlled decommission, historical
+source preserved, exact rollback. Do not build a legacy IPC/status adapter
+into the target. If old downstream must change to consume a DB contract,
+that is a causally required scope change, not a rewrite of its algorithms.
+Prove each actual current capability before retirement; no dual production
+writer or duplicate executable request.
+
+Acceptance remains the 15 owner checklist items of the approved roadmap:
+both actual strategies; algorithm parity; versioned changes without Python
+modification; new strategy demands; automatic history; demand withdrawal;
+dedup market data; no stop on shortage; auto-resume; strategy isolation;
+MarketSource restart resilience; fresh compatible Entry facts; no double
+execution; OPEN obligation preservation; old Observer out of runtime.
+Additional target invariant: only the five trading component roles communicate
+through PostgreSQL, no mandatory extra business daemon. Existing source
+algorithms, financial gates, exact release/rollback and robot acceptance are
+not waived. Source change alone is not deployed behavior.

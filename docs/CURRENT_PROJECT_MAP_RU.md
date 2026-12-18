@@ -1,8 +1,10 @@
 # CRIPTA — текущая карта проекта
 
-**Версия:** 12.58
-**Дата:** 2026-12-15
+**Версия:** 12.59
+**Дата:** 2026-12-18
 **Статус:** текущая карта реализации; не заменяет архитектурный контракт
+
+**TARGET / CHECKED HERE 2026-12-18 — SM-01, NOT IMPLEMENTED/DEPLOYED:** OWNER DECISION #865 comment 7842721222 задаёт пять целевых runtime ролей в ARCH §62, не фактический inventory. Verified remote/source mirror 4b1fd8614737e010750e0fe8b2c46de5e5c9b113, clean status; robot 0.11.14, 527 commands/24 services per capability summary, 153 registered worktrees, no named Strategy Monitor match. Existing CORE draft #1256 head bfe964e7ff4cb85bc2105c4e2ca05ebd13f89a9c preserved; job d95cd71501f74ab2e7ea523b9ae46af6546101a90514878788ab325f619d3338 HANDOFF_CLAIMED freshly observed. Prior SM-01 service readback Observer FAILED exit 44, runtime read-only DB role cripta verified; actual strategy rows, position/ACL/behavior and claimed job terminal outcome NOT VERIFIED. No production stop/restart, DDL, financial mutation or new runner. Old service inventory below remains existing/historical evidence, not target dependency list.
 
 # 1. Source of truth
 

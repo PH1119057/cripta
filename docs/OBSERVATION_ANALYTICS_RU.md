@@ -1,8 +1,10 @@
 # CRIPTA — наблюдение, контекст, мониторинг и аналитика
 
-**Версия:** 2.10
-**Дата:** 2026-12-11
+**Версия:** 2.11
+**Дата:** 2026-12-18
 **Статус:** активный канонический контракт наблюдательно-аналитического контура
+
+**Целевой runtime (OWNER DECISION 2026-12-18):** ARCH §62 является owner физической topology. MarketSource обслуживает exact market fact requirements; Strategy Monitor рассчитывает активные Strategy и независимо публикует INPUT_OK/OUTPUT_OK и causal candidate facts в PostgreSQL. Старые MAYAK/Dispatcher/Observer/Supervisor не являются обязательными runtime dependencies; наблюдательная/исследовательская семантика остаётся отдельной, optional read-only. §3.3 legacy UI projection не является новым вычислительным сервисом; §7.10 data integrity, coverage и provenance сохраняются с новым owner; status-file/IPC не переносятся как target dependencies.
 
 Этот документ объединяет MAYAK, Dispatcher, Monitoring, Lifecycle Supervisor,
 Position Supervisor, Analyst и Research. Ни один из этих компонентов не получает торговые права из-за
