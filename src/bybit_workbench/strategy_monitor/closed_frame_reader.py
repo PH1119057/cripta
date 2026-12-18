@@ -179,7 +179,10 @@ class ClosedFrameReader:
             predecessor = previous.previous_publication_id if replay else (
                 previous.publication_id if previous else None
             )
-            if previous and not replay and event_at != previous.event_at + timedelta(minutes=int(tf)):
+            if (
+                previous and not replay
+                and event_at != previous.event_at + timedelta(minutes=int(tf))
+            ):
                 raise InputUnavailable("CLOSED_FRAME_ANCHOR_GAP")
             facts = tuple(_fact(self.connection, d, row[3], event_at, published)
                           for d in scope.demands)

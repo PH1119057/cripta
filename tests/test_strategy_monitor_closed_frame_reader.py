@@ -4,14 +4,21 @@ from datetime import UTC, datetime, timedelta
 from unittest import TestCase
 
 from bybit_workbench.strategy_monitor.closed_frame_reader import ClosedFrameReader
-from bybit_workbench.strategy_monitor.engine import InputUnavailable
-
-from test_strategy_monitor_engine import SCOPE
+from bybit_workbench.strategy_monitor.demands import DataDemand
+from bybit_workbench.strategy_monitor.engine import InputUnavailable, Scope, ScopeKey
+from bybit_workbench.universal_entry.contracts import FrozenPolicy, TradeDirection
 
 NOW = datetime(2026, 12, 18, 12, tzinfo=UTC)
 COMMIT = "a" * 40
-DEMAND = replace(SCOPE.demands[0], history_units=2, causal_anchor="closed_event")
-SCOPE = replace(SCOPE, demands=(DEMAND,))
+DEMAND = DataDemand(
+    "closed_candle.v1", "source", "instrument", "AAA", "5m", 2, 60,
+    "closed_event", "original",
+)
+KEY = ScopeKey("a", 1, "strategy", "1", "fp", "plan", "source", "instrument", "AAA")
+SCOPE = Scope(
+    KEY, "test.v1", FrozenPolicy.from_mapping(), (DEMAND,),
+    frozenset({TradeDirection.LONG}), 30, DEMAND.data_type_id, DEMAND.grain,
+)
 
 
 class Rows:

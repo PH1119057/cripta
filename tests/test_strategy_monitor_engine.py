@@ -76,6 +76,36 @@ class EngineTests(TestCase):
         self.assertEqual(store.commits, 1)
         self.assertEqual(store.rows[KEY].candidates[0].candidate_id, candidate_id)
 
+    def test_multiple_events_per_publication_preserve_order(self) -> None:
+        store = MemoryStore()
+        registry = {"test.v1": algorithm}
+        run_scope(SCOPE, store, lambda *_: FRAME, registry, NOW)
+        first_id = store.rows[KEY].candidates[0].candidate_id
+        next_frame = replace(
+            FRAME, previous_publication_id=FRAME.publication_id, previous_event_index=0,
+            event_index=1, source_event_id="original-2",
+        )
+        gap = replace(next_frame, event_index=2)
+        self.assertFalse(run_scope(SCOPE, store, lambda *_: gap, registry, NOW).input_ok)
+        self.assertEqual(store.rows[KEY].event_index, 0)
+        status = run_scope(SCOPE, store, lambda *_: next_frame, registry, NOW)
+        self.assertTrue(status.output_ok)
+        self.assertEqual(status.event_index, 1)
+        self.assertNotEqual(store.rows[KEY].candidates[0].candidate_id, first_id)
+        self.assertEqual(
+            run_scope(SCOPE, store, lambda *_: next_frame, registry, NOW).reason,
+            "EXACT_REPLAY",
+        )
+        self.assertEqual(store.commits, 2)
+        next_publication = replace(
+            next_frame, publication_id=101, previous_event_index=1,
+            event_index=0, source_event_id="original-3",
+        )
+        self.assertTrue(
+            run_scope(SCOPE, store, lambda *_: next_publication, registry, NOW).output_ok,
+        )
+        self.assertEqual(store.rows[KEY].previous_event_index, 1)
+
     def test_gap_and_recovery_exact_cursor(self) -> None:
         store = MemoryStore()
         registry = {"test.v1": algorithm}

@@ -272,6 +272,24 @@ def test_publish_reconcile_and_withdraw() -> None:
                 SELECT count(*) FROM strategy_monitor.current_entry_candidates
                 WHERE activation_id=%s
             """, (activation_id,)).fetchone() == (1,)
+            # Two original events in one publication must have distinct immutable
+            # checkpoints/candidates, with an exact predecessor and retry fence.
+            third_frame = replace(
+                second_frame, previous_publication_id=publications[1],
+                previous_event_index=0, event_index=1, source_event_id="new-event-2",
+            )
+            status = run_scope(scope, store, lambda *_: third_frame, {"test.v1": algorithm}, now)
+            assert status.output_ok is True and status.event_index == 1
+            latest = store.read_checkpoint(key)
+            assert latest is not None and latest.event_index == 1
+            assert store.commit(latest)
+            assert runtime.execute("""
+                SELECT count(*) FROM strategy_monitor.current_entry_candidates
+                WHERE activation_id=%s
+            """, (activation_id,)).fetchone() == (2,)
+            assert run_scope(
+                scope, store, lambda *_: third_frame, {"test.v1": algorithm}, now,
+            ).reason == "EXACT_REPLAY"
             store.record_status(key, ScopeStatus(False, None, "INPUT_GAP"), datetime.now(UTC))
             assert runtime.execute("""
                 SELECT count(*) FROM strategy_monitor.current_entry_candidates
@@ -281,9 +299,9 @@ def test_publish_reconcile_and_withdraw() -> None:
                 SELECT count(*) FROM strategy_monitor.entry_candidate_facts f
                 JOIN strategy_monitor.compute_scopes s USING(scope_id)
                 WHERE s.activation_id=%s
-            """, (activation_id,)).fetchone() == (2,)
+            """, (activation_id,)).fetchone() == (3,)
             restored = run_scope(
-                scope, store, lambda *_: second_frame, {"test.v1": algorithm}, datetime.now(UTC),
+                scope, store, lambda *_: third_frame, {"test.v1": algorithm}, datetime.now(UTC),
             )
             assert restored.output_ok is True
             admin.execute("""

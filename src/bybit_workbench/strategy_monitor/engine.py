@@ -91,6 +91,8 @@ class MarketFrame:
     event_at: datetime
     seed_proven: bool
     facts: tuple[InputFact, ...]
+    event_index: int = 0
+    previous_event_index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +134,8 @@ class Checkpoint:
     input_digest: str
     algorithm_state: FrozenPolicy
     candidates: tuple[EntryCandidateFact, ...]
+    event_index: int = 0
+    previous_event_index: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +144,7 @@ class ScopeStatus:
     output_ok: bool | None
     reason: str
     publication_id: int | None = None
+    event_index: int = 0
 
 
 class InputUnavailable(ValueError):
@@ -169,16 +174,26 @@ def validate_frame(
             scope.key.source_id, scope.key.instrument_id,
         )
         or type(frame.publication_id) is not int or frame.publication_id <= 0
+        or type(frame.event_index) is not int or frame.event_index < 0
         or not frame.source_event_id.strip()
     ):
         raise InputUnavailable("MARKET_IDENTITY_OR_TIME_INVALID")
     if previous is None:
-        if frame.previous_publication_id is not None or not frame.seed_proven:
+        if (
+            frame.previous_publication_id is not None or frame.previous_event_index is not None
+            or frame.event_index != 0 or not frame.seed_proven
+        ):
             raise InputUnavailable("SEED_NOT_PROVEN")
     elif (
         previous.key != scope.key
         or frame.previous_publication_id != previous.publication_id
-        or frame.publication_id <= previous.publication_id
+        or (frame.previous_event_index if frame.previous_event_index is not None else 0)
+           != previous.event_index
+        or (frame.publication_id, frame.event_index)
+           <= (previous.publication_id, previous.event_index)
+        or (frame.publication_id == previous.publication_id
+            and frame.event_index != previous.event_index + 1)
+        or (frame.publication_id > previous.publication_id and frame.event_index != 0)
         or frame.event_at < previous.event_at
         or frame.source_event_id == previous.source_event_id
     ):
@@ -227,6 +242,9 @@ def calculate(
         scope.key, frame.publication_id, frame.previous_publication_id,
         frame.source_event_id, frame.event_at, fingerprint(frame), result.state,
         tuple(sorted(candidates, key=lambda c: c.direction.value)),
+        frame.event_index,
+        (frame.previous_event_index if frame.previous_event_index is not None else 0)
+        if frame.previous_publication_id is not None else None,
     )
 
 
@@ -239,10 +257,14 @@ def run_scope(
     try:
         previous = store.read_checkpoint(scope.key)
         frame = read_frame(scope, previous)
-        if previous is not None and frame.publication_id == previous.publication_id:
+        if previous is not None and (frame.publication_id, frame.event_index) == (
+            previous.publication_id, previous.event_index,
+        ):
             if fingerprint(frame) != previous.input_digest:
                 raise InputUnavailable("REPLAY_CONTENT_MISMATCH")
-            status = ScopeStatus(True, True, "EXACT_REPLAY", previous.publication_id)
+            status = ScopeStatus(
+                True, True, "EXACT_REPLAY", previous.publication_id, previous.event_index,
+            )
         else:
             validate_frame(scope, previous, frame, now)
             input_ok = True
@@ -258,7 +280,9 @@ def run_scope(
             else:
                 if not committed:
                     raise OutputRejected("STALE_SCOPE_OR_CONCURRENT_CURSOR")
-                status = ScopeStatus(True, True, "COMPUTED", checkpoint.publication_id)
+                status = ScopeStatus(
+                    True, True, "COMPUTED", checkpoint.publication_id, checkpoint.event_index,
+                )
     except InputUnavailable as exc:
         status = ScopeStatus(False, None, str(exc))
     except OutputRejected as exc:

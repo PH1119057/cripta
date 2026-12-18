@@ -78,22 +78,25 @@ class PostgresCheckpointStore:
         """, (key.activation_id, key.activation_event_id, key.source_id,
               key.instrument_id, key.symbol)).fetchone() == (True,)
 
-    def _read(self, key: ScopeKey, publication_id: int | None) -> Checkpoint | None:
+    def _read(
+        self, key: ScopeKey, publication_id: int | None, event_index: int | None = None,
+    ) -> Checkpoint | None:
         scope_id = fingerprint(key)
         rows = self.connection.execute("""
             SELECT publication_id,previous_publication_id,source_event_id,event_at,
-                   input_digest,algorithm_state,candidate_count
+                   input_digest,algorithm_state,candidate_count,event_index,previous_event_index
             FROM strategy_monitor.compute_checkpoints
             WHERE scope_id=%s AND (%s::bigint IS NULL OR publication_id=%s)
-            ORDER BY publication_id DESC LIMIT 1
-        """, (scope_id, publication_id, publication_id)).fetchone()
+              AND (%s::integer IS NULL OR event_index=%s)
+            ORDER BY publication_id DESC,event_index DESC LIMIT 1
+        """, (scope_id, publication_id, publication_id, event_index, event_index)).fetchone()
         if rows is None:
             return None
         candidate_rows = self.connection.execute("""
             SELECT candidate_id,direction,reference_price,event_at,valid_until,details
             FROM strategy_monitor.entry_candidate_facts
-            WHERE scope_id=%s AND publication_id=%s ORDER BY direction
-        """, (scope_id, rows[0])).fetchall()
+            WHERE scope_id=%s AND publication_id=%s AND event_index=%s ORDER BY direction
+        """, (scope_id, rows[0], rows[7])).fetchall()
         if len(candidate_rows) != rows[6]:
             raise ContractError("incomplete stored checkpoint")
         candidates = tuple(EntryCandidateFact(
@@ -103,6 +106,7 @@ class PostgresCheckpointStore:
         return Checkpoint(
             key, int(str(rows[0])), int(str(rows[1])) if rows[1] is not None else None,
             str(rows[2]), _time(rows[3]), str(rows[4]), _policy(rows[5]), candidates,
+            int(str(rows[7])), int(str(rows[8])) if rows[8] is not None else None,
         )
 
     def read_checkpoint(self, key: ScopeKey) -> Checkpoint | None:
@@ -115,41 +119,48 @@ class PostgresCheckpointStore:
             if not self._ensure_scope(key):
                 return False
             current = self._read(key, None)
-            if current is not None and current.publication_id == checkpoint.publication_id:
+            if current is not None and (current.publication_id, current.event_index) == (
+                checkpoint.publication_id, checkpoint.event_index,
+            ):
                 if current != checkpoint:
                     raise ContractError("checkpoint replay content mismatch")
                 return True
-            if (current.publication_id if current else None) != checkpoint.previous_publication_id:
+            if (
+                (current.publication_id, current.event_index) if current else (None, None)
+            ) != (checkpoint.previous_publication_id, checkpoint.previous_event_index):
                 return False
             inserted = self.connection.execute("""
                 INSERT INTO strategy_monitor.compute_checkpoints(
-                    scope_id,publication_id,previous_publication_id,source_event_id,
-                    event_at,input_digest,algorithm_state,candidate_count
+                    scope_id,publication_id,event_index,previous_publication_id,
+                    previous_event_index,
+                    source_event_id,event_at,input_digest,algorithm_state,candidate_count
                 )
-                SELECT %s,%s,%s,%s,%s,%s,%s::jsonb,%s
+                SELECT %s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s
                 FROM analytics.market_publications p
                 WHERE p.publication_id=%s AND p.market_source_id=%s
                   AND %s < p.as_of_second + interval '1 second'
                 ON CONFLICT DO NOTHING RETURNING publication_id
-            """, (scope_id, checkpoint.publication_id, checkpoint.previous_publication_id,
+            """, (scope_id, checkpoint.publication_id, checkpoint.event_index,
+                  checkpoint.previous_publication_id, checkpoint.previous_event_index,
                   checkpoint.source_event_id, checkpoint.event_at, checkpoint.input_digest,
                   checkpoint.algorithm_state.payload_json, len(checkpoint.candidates),
                   checkpoint.publication_id, key.source_id, checkpoint.event_at)).fetchone()
             if inserted is None:
-                stored = self._read(key, checkpoint.publication_id)
+                stored = self._read(key, checkpoint.publication_id, checkpoint.event_index)
                 if stored is not None and stored != checkpoint:
                     raise ContractError("checkpoint replay content mismatch")
                 return stored == checkpoint
             for fact in checkpoint.candidates:
                 self.connection.execute("""
                     INSERT INTO strategy_monitor.entry_candidate_facts(
-                        candidate_id,scope_id,publication_id,direction,reference_price,
+                        candidate_id,scope_id,publication_id,event_index,direction,reference_price,
                         event_at,valid_until,details
-                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
+                    ) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
                 """, (fact.candidate_id, scope_id, checkpoint.publication_id,
+                      checkpoint.event_index,
                       fact.direction.value, fact.reference_price, fact.event_at,
                       fact.valid_until, fact.details.payload_json))
-            if self._read(key, checkpoint.publication_id) != checkpoint:
+            if self._read(key, checkpoint.publication_id, checkpoint.event_index) != checkpoint:
                 raise ContractError("checkpoint atomic readback mismatch")
             return True
 
@@ -159,12 +170,15 @@ class PostgresCheckpointStore:
                 raise ContractError("inactive or unverified compute scope")
             self.connection.execute("""
                 INSERT INTO strategy_monitor.compute_state(
-                    scope_id,input_ok,output_ok,publication_id,reason,observed_at
-                ) VALUES (%s,%s,%s,%s,%s,%s)
+                    scope_id,input_ok,output_ok,publication_id,event_index,reason,observed_at
+                ) VALUES (%s,%s,%s,%s,%s,%s,%s)
                 ON CONFLICT (scope_id) DO UPDATE SET
                     input_ok=excluded.input_ok,output_ok=excluded.output_ok,
-                    publication_id=excluded.publication_id,reason=excluded.reason,
+                    publication_id=excluded.publication_id,event_index=excluded.event_index,
+                    reason=excluded.reason,
                     observed_at=excluded.observed_at
                 WHERE strategy_monitor.compute_state.observed_at <= excluded.observed_at
             """, (fingerprint(key), status.input_ok, status.output_ok,
-                  status.publication_id, status.reason, now))
+                  status.publication_id,
+                  status.event_index if status.publication_id is not None else None,
+                  status.reason, now))
