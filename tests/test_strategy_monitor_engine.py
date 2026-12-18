@@ -96,7 +96,7 @@ class EngineTests(TestCase):
                      replace(FRAME.facts[0], continuous=False),
                      replace(FRAME.facts[0], observed_at=NOW-timedelta(seconds=61))):
             store = MemoryStore()
-            status = run_scope(SCOPE, store, lambda *_: replace(FRAME, facts=(fact,)),
+            status = run_scope(SCOPE, store, lambda *_, fact=fact: replace(FRAME, facts=(fact,)),
                                {"test.v1": algorithm}, NOW)
             self.assertFalse(status.input_ok)
             self.assertIsNone(status.output_ok)
