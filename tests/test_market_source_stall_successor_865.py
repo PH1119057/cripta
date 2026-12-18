@@ -1,8 +1,10 @@
 """Exact successor proof: no moving old seals, no partial closure."""
+
 import pytest
 from market_source_historical_fixture import historical_bytes
 
 from operations.infrastructure import market_source_stall_successor_865 as successor
+
 
 def test_exact_diagnostic_delta_and_reverse_old_blobs():
     reviewed = successor.reviewed_delta()
