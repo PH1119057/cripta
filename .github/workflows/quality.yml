@@ -35,6 +35,13 @@ jobs:
           git fetch --no-tags --depth=1 origin "$sha"
           test "$(git cat-file -t "$sha")" = commit
           test "$(git rev-parse "$sha^{tree}")" = "$tree"
+      - name: Fetch immutable MarketSource historical regression fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=cab5eac7de45e125487c825eb94ab656557fd8b0
+          git fetch --no-tags --depth=1 origin "$sha"
+          test "$(git rev-parse "$sha^{commit}")" = "$sha"
       - name: Checkout exact Ruff/mypy baseline (no secrets)
         uses: actions/checkout@v4
         with:

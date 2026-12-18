@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from market_source_historical_fixture import historical_bytes
 
 from operations.infrastructure.market_source_stall_successor_865 import (
     normalize_historical_blob,
@@ -43,7 +44,7 @@ def test_recovery_pins_only_reviewed_three_file_delta_and_existing_unit() -> Non
     new = {**prior, **{p: ("100644", oid) for p, oid in recovery._OVERLAYS.items()}}
     assert recovery._checked_delta(prior, new, prior) == new
     for path, oid in recovery._OVERLAYS.items():
-        data = normalize_historical_blob(path, (ROOT / path).read_bytes())
+        data = normalize_historical_blob(path, historical_bytes(path))
         assert hashlib.sha1(
             b"blob " + str(len(data)).encode() + b"\0" + data, usedforsecurity=False,
         ).hexdigest() == oid
