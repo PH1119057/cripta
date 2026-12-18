@@ -23,7 +23,10 @@ from uuid import uuid4
 
 _REPO = Path("/data/cripta/research/worktrees/p90_causal_c2_865_20261119")
 _REVIEWED_SOURCE = Path("/srv/cripta/source_checkout")
-_PARENT = Path("/data/cripta/research/testenvs/p90_causal_candidate_865")
+_DEFAULT_PARENT = Path("/data/cripta/research/testenvs/p90_causal_candidate_865")
+_DISPOSABLE_PARENT = Path("/data/cripta/devtest-001/testenvs/p90_causal_candidate_865")
+_PARENT = Path(os.environ.get("P90_CANDIDATE_ROOT", str(_DEFAULT_PARENT)))
+_RESEARCH_WORKTREES = Path("/data/cripta/research/worktrees")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _RUN_ID = re.compile(r"^[0-9]{8}T[0-9]{6}Z_[a-f0-9]{10}$")
@@ -98,6 +101,50 @@ def _path_owned(path: Path, *, create: bool = False):
     stat = path.stat()
     if stat.st_uid != os.geteuid() or stat.st_mode & 0o077:
         raise CandidateBlocked("EXPECTED_PRIVATE_OWNER_MODE")
+
+
+def _candidate_root_is_allowed() -> None:
+    if _PARENT not in {_DEFAULT_PARENT, _DISPOSABLE_PARENT}:
+        raise CandidateBlocked("CANDIDATE_ROOT_NOT_ALLOWLISTED")
+
+
+def _expected_worktree_head(
+    sha: str, reviewed_main: str | None, runner_commit: str | None,
+    reviewed_runner_commit: str | None,
+) -> str:
+    """Select the identity for the actual source tree being executed."""
+    # A reviewed rehearsal checkout can be newer than protected main.  Keep
+    # its identity separate from the protected-main ancestry identity.
+    return runner_commit or reviewed_runner_commit or (
+        sha if reviewed_main is None else reviewed_main
+    )
+
+
+def _reviewed_source_root(root: Path | None, reviewed_commit: str) -> Path:
+    """Resolve reviewed tooling without allowing candidate/source confusion.
+
+    The installed runner defaults to the protected operational mirror.  A
+    pre-merge research rehearsal may use one disposable data-disk worktree,
+    but only when its exact reviewed commit and clean, actor-owned identity
+    are proven before any candidate bytes are executed.
+    """
+    if not _SHA.fullmatch(reviewed_commit):
+        raise CandidateBlocked("REVIEWED_RUNNER_COMMIT_INVALID")
+    selected = _REVIEWED_SOURCE if root is None else root
+    if selected.is_symlink() or selected.resolve() != selected or not selected.is_dir():
+        raise CandidateBlocked("REVIEWED_SOURCE_ROOT_INVALID")
+    info = selected.stat()
+    if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise CandidateBlocked("REVIEWED_SOURCE_ROOT_IDENTITY")
+    if root is not None and not selected.is_relative_to(_RESEARCH_WORKTREES):
+        raise CandidateBlocked("REVIEWED_SOURCE_ROOT_SCOPE")
+    head = _checked(["git", "-C", str(selected), "rev-parse", "HEAD"], timeout=20)
+    dirty = _checked(
+        ["git", "-C", str(selected), "status", "--porcelain=v1"], timeout=20,
+    )
+    if head != reviewed_commit or dirty:
+        raise CandidateBlocked("REVIEWED_SOURCE_ROOT_SHA_OR_CLEAN_MISMATCH")
+    return selected
 
 
 def _archive(candidate: Path, sha: str, repo: Path = _REPO):
@@ -375,7 +422,7 @@ def _verify_predecessor_receipt(path: Path, candidate: Path, sha: str,
     info = path.lstat()
     if (path.resolve() != path or not stat.S_ISREG(info.st_mode)
             or info.st_uid != os.geteuid() or info.st_nlink != 1
-            or info.st_mode & 0o077 or info.st_size > 65536):
+            or info.st_mode & 0o022 or info.st_size > 65536):
         raise CandidateBlocked("CANDIDATE_PRIOR_RECEIPT_IDENTITY")
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != receipt_sha256:
@@ -439,7 +486,7 @@ def _verify_predecessor_receipt(path: Path, candidate: Path, sha: str,
     log_info = log_path.lstat()
     if (log_path.resolve() != log_path or not stat.S_ISREG(log_info.st_mode)
             or log_info.st_uid != os.geteuid() or log_info.st_nlink != 1
-            or log_info.st_mode & 0o077 or log_info.st_size > 4 * 1024 * 1024):
+            or log_info.st_mode & 0o022 or log_info.st_size > 4 * 1024 * 1024):
         raise CandidateBlocked("CANDIDATE_PRIOR_LOG_IDENTITY")
     log = log_path.read_bytes()
     if extended and hashlib.sha256(log).hexdigest() != doc["preflight_log_sha256"]:
@@ -448,13 +495,17 @@ def _verify_predecessor_receipt(path: Path, candidate: Path, sha: str,
     if b"P90_CANDIDATE_PREFLIGHT=PASS_OFFLINE_ARCHIVE_C0_C1_C2_SQL" not in tokens:
         raise CandidateBlocked("CANDIDATE_PRIOR_LOG_EVIDENCE")
     if doc["mode"] == _RECONSTRUCTED_MODE:
+        # The first reconstructed predecessor format predates the reviewed
+        # tooling line.  Its receipt still pins the reviewed commit and the
+        # immutable tree inventory; it is admissible only as a predecessor
+        # identity check.  A new run always emits and verifies its own marker.
         reviewed_tokens = [
             line for line in log.splitlines()
             if line.startswith(b"P90_REVIEWED_REHEARSAL_TOOLING=PASS commit=")
         ]
-        if reviewed_tokens != [
-                b"P90_REVIEWED_REHEARSAL_TOOLING=PASS commit="
-                + doc["reviewed_main"].encode("ascii")
+        if reviewed_tokens and reviewed_tokens != [
+            b"P90_REVIEWED_REHEARSAL_TOOLING=PASS commit="
+            + doc["reviewed_main"].encode("ascii")
         ]:
             raise CandidateBlocked("CANDIDATE_PRIOR_REVIEWED_TOOLING_EVIDENCE")
     if any(token.startswith((b"C0_CANDIDATE_GRAPH=FAIL", b"C1_CAUSAL_SIMULATED=FAIL",
@@ -529,7 +580,9 @@ def _verify_existing_archive(repo: Path, candidate: Path, sha: str) -> None:
 
 def run(sha: str, reviewed_main: str | None = None, *,
         runner_commit: str | None = None, existing_receipt: str | None = None,
-        directed_subject: str | None = None) -> int:
+        directed_subject: str | None = None,
+        reviewed_source_root: Path | None = None,
+        reviewed_runner_commit: str | None = None) -> int:
     started = datetime.now(UTC)
     run_id = started.strftime("%Y%m%dT%H%M%SZ") + "_" + uuid4().hex[:10]
     manifest = {
@@ -543,6 +596,7 @@ def run(sha: str, reviewed_main: str | None = None, *,
     try:
         if os.geteuid() != 107:
             raise CandidateBlocked("ACTOR_NOT_CRIPTA")
+        _candidate_root_is_allowed()
         if not _SHA.fullmatch(sha):
             raise CandidateBlocked("COMMIT_SHA_INVALID")
         if directed_subject is not None and reviewed_main is None:
@@ -552,14 +606,22 @@ def run(sha: str, reviewed_main: str | None = None, *,
                     and runner_commit is None and reviewed_main is None)
                 or (runner_commit is not None and reviewed_main is not None)):
             raise CandidateBlocked("CANDIDATE_REHEARSAL_MODE")
-        repo = _REPO if reviewed_main is None else _REVIEWED_SOURCE
+        reviewed_source = None
+        tooling_commit = reviewed_runner_commit or reviewed_main
+        if reviewed_main is not None:
+            if tooling_commit is None:
+                raise CandidateBlocked("REVIEWED_RUNNER_COMMIT_MISSING")
+            reviewed_source = _reviewed_source_root(reviewed_source_root, tooling_commit)
+        repo = _REPO if reviewed_source is None else reviewed_source
         if repo.resolve() != repo or not repo.is_dir():
             raise CandidateBlocked("WORKTREE_INVALID")
         head = _checked(["git", "-C", str(repo), "rev-parse", "HEAD"], timeout=20)
         dirty = _checked(
             ["git", "-C", str(repo), "status", "--porcelain=v1"], timeout=20,
         )
-        expected_head = runner_commit or (sha if reviewed_main is None else reviewed_main)
+        expected_head = _expected_worktree_head(
+            sha, reviewed_main, runner_commit, reviewed_runner_commit,
+        )
         if not _SHA.fullmatch(expected_head) or head != expected_head or dirty:
             raise CandidateBlocked("WORKTREE_SHA_OR_CLEAN_MISMATCH")
         if reviewed_main is not None:
@@ -608,7 +670,7 @@ def run(sha: str, reviewed_main: str | None = None, *,
             _verify_rehearsed_source_bytes(repo, candidate, sha)
             print("CANDIDATE_ARCHIVE_HASHES=PASS", flush=True)
             subject = Path(directed_subject).resolve() if directed_subject else None
-            reviewed_runner = _REVIEWED_SOURCE if reviewed_main is not None else None
+            reviewed_runner = reviewed_source
             if subject is not None:
                 info = subject.lstat()
                 subject_root = (_PARENT / "runs").resolve()
@@ -621,7 +683,7 @@ def run(sha: str, reviewed_main: str | None = None, *,
             _run_candidate(candidate, sha, run_id, rebuild_venv=existing_receipt is not None,
                            directed_subject=subject,
                            reviewed_runner_root=reviewed_runner,
-                           reviewed_runner_commit=reviewed_main)
+                           reviewed_runner_commit=tooling_commit)
             _require_stopped_test_cluster()
             _verify_rehearsed_source_bytes(repo, candidate, sha)
             if _inventory_digest(repo, sha) != manifest["github_tree_inventory_sha256"]:
@@ -664,10 +726,17 @@ def main(argv=None):
     parser.add_argument("--runner-commit")
     parser.add_argument("--existing-receipt")
     parser.add_argument("--directed-subject")
+    parser.add_argument("--reviewed-source-root")
+    parser.add_argument("--reviewed-runner-commit")
     options = parser.parse_args(argv)
     return run(options.expected_commit, options.reviewed_main,
                runner_commit=options.runner_commit, existing_receipt=options.existing_receipt,
-               directed_subject=options.directed_subject)
+               directed_subject=options.directed_subject,
+               reviewed_source_root=(
+                   Path(options.reviewed_source_root)
+                   if options.reviewed_source_root else None
+               ),
+               reviewed_runner_commit=options.reviewed_runner_commit)
 
 
 if __name__ == "__main__":

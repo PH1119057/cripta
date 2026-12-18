@@ -407,8 +407,12 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
             subject = runs / "subject.json"
             subject.write_bytes(b"{}")
             subject.chmod(0o600)
-            reviewed_root = root / "reviewed"
+            worktrees = root / "worktrees"
+            worktrees.mkdir()
+            worktrees.chmod(0o700)
+            reviewed_root = worktrees / "reviewed"
             reviewed_root.mkdir()
+            reviewed_root.chmod(0o700)
 
             def checked(command, **_kwargs):
                 return reviewed_main if command[3] == "rev-parse" else ""
@@ -427,7 +431,9 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
 
             with (
                 patch.object(archive, "_PARENT", parent),
+                patch.object(archive, "_DISPOSABLE_PARENT", parent),
                 patch.object(archive, "_REVIEWED_SOURCE", reviewed_root),
+                patch.object(archive, "_RESEARCH_WORKTREES", worktrees),
                 patch.object(archive, "_path_owned"),
                 patch.object(archive, "_checked", side_effect=checked),
                 patch.object(archive, "_legacy_receipt", return_value=runs / "prior.json"),
@@ -527,3 +533,4 @@ class CandidateEndpointRehearsalTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

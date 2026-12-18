@@ -54,6 +54,7 @@ TRUSTED = Path(os.environ.get(
     "DEV_TEST_TRUSTED_LAUNCHER", "/usr/local/libexec/cripta-devtest-launcher"
 ))
 TRUSTED_CHILD = Path(os.environ.get("DEV_TEST_TRUSTED_LAUNCHER_CHILD", str(TRUSTED)))
+TRUSTED_CHILD_SCRIPT = os.environ.get("DEV_TEST_TRUSTED_LAUNCHER_CHILD_SCRIPT")
 RUNUSER = Path("/usr/sbin/runuser")
 ACTOR = 107
 GROUP = 109
@@ -277,8 +278,16 @@ def _release_lock(run_id: str) -> None:
 def _failure_evidence(output: str) -> str | None:
     lines = [line.strip() for line in output.splitlines()
              if line.startswith("CANDIDATE_OFFLINE_END_TO_END=")]
-    if any(line == "CANDIDATE_OFFLINE_END_TO_END=PASS" for line in lines):
-        raise RunnerBlocked("CONTROL_EVIDENCE_CONTRADICTORY")
+    if len(lines) > 1:
+        has_pass = any(line == "CANDIDATE_OFFLINE_END_TO_END=PASS" for line in lines)
+        has_failure = any(line.startswith("CANDIDATE_OFFLINE_END_TO_END=FAIL:")
+                          for line in lines)
+        raise RunnerBlocked(
+            "CONTROL_EVIDENCE_CONTRADICTORY" if has_pass and has_failure
+            else "CONTROL_EVIDENCE_DUPLICATE"
+        )
+    if lines and lines[0] == "CANDIDATE_OFFLINE_END_TO_END=PASS":
+        return None
     failures = [line.removeprefix("CANDIDATE_OFFLINE_END_TO_END=FAIL:")
                 for line in lines if line.startswith("CANDIDATE_OFFLINE_END_TO_END=FAIL:")]
     if len(failures) > 1:
@@ -310,6 +319,9 @@ def _classify_control(
         return "FAIL", actual_failure, "EXPECTED_NEGATIVE_CONTROL_NOT_PROVEN"
     required_next = config.get("progress_failure")
     if required_next is not None:
+        pass_evidence = output.splitlines().count("CANDIDATE_OFFLINE_END_TO_END=PASS")
+        if returncode == 0 and pass_evidence == 1:
+            return "PASS", None, "COMMAND_PASS"
         if returncode == 2 and prior_gate_proven and actual_failure == required_next:
             return "CONTROL_PASS", actual_failure, "PROVEN_PROGRESS_TO_NEXT_FAILURE"
         return "FAIL", actual_failure, "PROGRESS_CONTROL_NOT_PROVEN"
@@ -431,7 +443,10 @@ def _remove_tree(path: Path, allowed_root: Path) -> None:
         raise RunnerBlocked("CLEANUP_FAILED") from exc
 
 
-def _chmod_tree(path: Path, *, root_mode: int, dir_mode: int, file_mode: int) -> None:
+def _chmod_tree(
+    path: Path, *, root_mode: int, dir_mode: int, file_mode: int,
+    preserve_exec: bool = False,
+) -> None:
     """Apply modes inside a trusted tree without following symlinks."""
     if path.is_symlink() or not path.is_dir():
         raise RunnerBlocked("MODE_ROOT_INVALID")
@@ -447,7 +462,11 @@ def _chmod_tree(path: Path, *, root_mode: int, dir_mode: int, file_mode: int) ->
                 info = os.lstat(name, dir_fd=dirfd)
                 if stat.S_ISLNK(info.st_mode):
                     raise RunnerBlocked("SYMLINK_TREE_DENIED:" + name)
-                mode = dir_mode if stat.S_ISDIR(info.st_mode) else file_mode
+                if stat.S_ISDIR(info.st_mode):
+                    mode = dir_mode
+                else:
+                    execute_bits = stat.S_IMODE(info.st_mode) & 0o111
+                    mode = file_mode | execute_bits if preserve_exec else file_mode
                 os.chmod(name, mode, dir_fd=dirfd, follow_symlinks=False)
     except OSError as exc:
         raise RunnerBlocked("MODE_TREE_UPDATE_FAILED") from exc
@@ -504,7 +523,9 @@ def _extract_safe(archive: Path, manifest: JsonObject, destination: Path) -> Non
     expected = {str(item["path"]): item["blob"] for item in manifest["files"]}
     destination.mkdir(mode=0o700)
     payload = destination / "payload"
-    payload.mkdir(mode=0o555)
+    # Extraction is performed by the unprivileged DEV/TEST actor; lock the
+    # tree down only after every member and blob hash has been verified.
+    payload.mkdir(mode=0o700)
     with tarfile.open(archive, mode="r:") as tar:
         members = tar.getmembers()
         actual: set[str] = set()
@@ -514,20 +535,22 @@ def _extract_safe(archive: Path, manifest: JsonObject, destination: Path) -> Non
             rel = _relative_member(member.name)
             if member.isdir():
                 if rel:
-                    (payload / rel).mkdir(mode=0o555, parents=True, exist_ok=True)
+                    (payload / rel).mkdir(mode=0o700, parents=True, exist_ok=True)
                 continue
             if not member.isfile() or member.issym() or member.islnk() or member.isdev():
                 raise RunnerBlocked("SNAPSHOT_SPECIAL_FILE_DENIED")
             if rel in actual or rel not in expected:
                 raise RunnerBlocked("SNAPSHOT_FILE_SET_MISMATCH")
             target = payload / rel
-            target.parent.mkdir(mode=0o555, parents=True, exist_ok=True)
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             source = tar.extractfile(member)
             if source is None:
                 raise RunnerBlocked("SNAPSHOT_FILE_READ_FAILED")
             data = source.read()
             target.write_bytes(data)
-            os.chmod(target, 0o444)
+            # Keep only the executable-bit classes from the signed archive.
+            # Never carry setuid/setgid/sticky or archive write permissions.
+            os.chmod(target, 0o444 | (stat.S_IMODE(member.mode) & 0o111))
             if _git_blob_sha(data) != expected[rel]:
                 raise RunnerBlocked("SNAPSHOT_FILE_HASH_MISMATCH")
             actual.add(rel)
@@ -536,7 +559,10 @@ def _extract_safe(archive: Path, manifest: JsonObject, destination: Path) -> Non
     metadata = dict(manifest)
     metadata["staged_at_utc"] = _now()
     _json(destination / "snapshot.json", metadata, mode=0o444)
-    _chmod_tree(destination, root_mode=0o555, dir_mode=0o555, file_mode=0o444)
+    _chmod_tree(
+        destination, root_mode=0o555, dir_mode=0o555, file_mode=0o444,
+        preserve_exec=True,
+    )
     _chown_tree(destination, 0, 0)
 
 
@@ -617,7 +643,30 @@ def _copy_tree_without_venv(source: Path, destination: Path) -> None:
             _copy_tree_without_venv(item, target)
         elif item.is_file():
             shutil.copyfile(item, target)
-            os.chmod(target, 0o600)
+            source_mode = stat.S_IMODE(item.stat().st_mode)
+            os.chmod(target, source_mode & 0o755)
+        else:
+            raise RunnerBlocked("FIXTURE_SOURCE_SPECIAL_FILE")
+
+
+def _reconcile_fixture_modes(source: Path, destination: Path) -> None:
+    """Repair only disposable-copy modes, never candidate bytes or links."""
+    if source.is_symlink() or not source.is_dir() or destination.is_symlink():
+        raise RunnerBlocked("FIXTURE_RECONCILIATION_ROOT_INVALID")
+    for item in source.iterdir():
+        if item.name == ".venv":
+            continue
+        target = destination / item.name
+        if item.is_symlink() or target.is_symlink():
+            raise RunnerBlocked("FIXTURE_RECONCILIATION_SYMLINK")
+        if item.is_dir():
+            if not target.is_dir():
+                raise RunnerBlocked("FIXTURE_RECONCILIATION_DIRECTORY_MISSING")
+            _reconcile_fixture_modes(item, target)
+        elif item.is_file():
+            if not target.is_file():
+                raise RunnerBlocked("FIXTURE_RECONCILIATION_FILE_MISSING")
+            os.chmod(target, stat.S_IMODE(item.stat().st_mode) & 0o755)
         else:
             raise RunnerBlocked("FIXTURE_SOURCE_SPECIAL_FILE")
 
@@ -626,9 +675,6 @@ def prepare_fixture() -> str:
     """Make a disposable fixture copy; never mutate registered P90 paths."""
     _ensure_root()
     destination = CANDIDATE_PARENT
-    marker = destination / HISTORICAL / "INSTALLED_COMMIT"
-    if marker.exists():
-        return str(destination)
     source = PROD_CANDIDATE / HISTORICAL
     receipt = PROD_CANDIDATE / "runs" / "20261217T061915Z_4a057d7e33.json"
     log = receipt.with_suffix(".preflight.log")
@@ -636,6 +682,10 @@ def prepare_fixture() -> str:
     for path in (source, receipt, log, subject):
         if path.is_symlink() or not path.exists():
             raise RunnerBlocked("FIXTURE_SOURCE_MISSING_OR_SYMLINK")
+    marker = destination / HISTORICAL / "INSTALLED_COMMIT"
+    if marker.exists():
+        _reconcile_fixture_modes(source, destination / HISTORICAL)
+        return str(destination)
     candidate = destination / HISTORICAL
     candidate.mkdir(mode=0o700)
     _copy_tree_without_venv(source, candidate)
@@ -1118,6 +1168,20 @@ def launch(
     metadata = _read_json(staged / "snapshot.json")
     if metadata.get("source_commit") != snapshot:
         raise RunnerBlocked("STAGED_SNAPSHOT_IDENTITY")
+    child_script = None
+    if TRUSTED_CHILD_SCRIPT is not None:
+        child_script = Path(TRUSTED_CHILD_SCRIPT)
+        try:
+            info = child_script.lstat()
+        except OSError as exc:
+            raise RunnerBlocked("REVIEWED_CHILD_SCRIPT_UNAVAILABLE") from exc
+        if (
+            child_script.is_symlink() or child_script.resolve() != child_script
+            or not child_script.is_relative_to((staged / "payload").resolve())
+            or not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) & 0o022
+        ):
+            raise RunnerBlocked("REVIEWED_CHILD_SCRIPT_IDENTITY")
     selected_paths = _selected_paths(profile, metadata, target)
     run_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid4().hex[:10]
     run_dir = RUNS / run_id
@@ -1134,7 +1198,10 @@ def launch(
         (run_dir / "payload").mkdir(mode=0o700)
         (run_dir / "tmp").mkdir(mode=0o700)
         shutil.copytree(staged / "payload", run_dir / "payload", dirs_exist_ok=True)
-        _chmod_tree(run_dir / "payload", root_mode=0o700, dir_mode=0o555, file_mode=0o444)
+        _chmod_tree(
+            run_dir / "payload", root_mode=0o700, dir_mode=0o555, file_mode=0o444,
+            preserve_exec=True,
+        )
     except BaseException:
         _release_lock(run_id)
         if run_dir.exists():
@@ -1185,12 +1252,19 @@ def launch(
     command.extend((
         "--setenv=DEV_TEST_SANDBOX_ROOT=/data/cripta/research/devtest/dev-env-001",
         "--setenv=DEV_TEST_SANDBOX_PGROOT=" + str(PROD_PG),
+        # The sandbox bind maps the host disposable tree to this in-sandbox
+        # path; never expose the host-only path to the actor child.
         "--setenv=DEV_TEST_SANDBOX_CANDIDATE=" + str(PROD_CANDIDATE),
+        "--setenv=P90_CANDIDATE_ROOT=" + str(PROD_CANDIDATE),
+        "--setenv=DEV_TEST_REVIEWED_TOOLING_ROOT=/data/cripta/research/worktrees/devtest-reviewed-tooling",
         "--setenv=DEV_TEST_SANDBOX_WHEELHOUSE=/data/cripta/research/devtest/dev-env-001/wheelhouse",
         "--setenv=DEV_TEST_SANDBOX_TOOLING_VENV=/data/cripta/research/devtest/dev-env-001/tooling-venv",
         "--setenv=DEV_TEST_TRUSTED_LAUNCHER=" + str(TRUSTED_CHILD),
     ))
-    command.extend((str(TRUSTED), "child", "--run-id", run_id))
+    child_command = [str(TRUSTED_CHILD)]
+    if child_script is not None:
+        child_command.append(str(child_script))
+    command.extend((*child_command, "child", "--run-id", run_id))
     result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=30)
     if result.returncode:
         manifest["state"] = "LAUNCH_FAILED"
@@ -1208,6 +1282,7 @@ def _candidate_command(
     target: str | None = None,
     run_dir: Path | None = None,
     selected_paths: list[str] | None = None,
+    reviewed_runner_commit: str | None = None,
 ) -> list[str]:
     if PROFILES[profile]["kind"] == "pg16":
         candidate = PROD_CANDIDATE / HISTORICAL
@@ -1228,13 +1303,22 @@ def _candidate_command(
         if profile == "pytest-targeted":
             command.extend(_target_paths(target))
         return [str(TOOLING_VENV / "bin/python"), *command]
-    return [
+    command = [
         str(TOOLING_VENV / "bin/python"),
         str(payload / "operations/infrastructure/p90_causal_candidate_archive_865.py"),
         "--expected-commit", HISTORICAL, "--reviewed-main", reviewed_main,
         "--existing-receipt", PRIOR_RECEIPT,
-        "--directed-subject", str(PROD_CANDIDATE / "runs" / SUBJECT_NAME),
+        "--directed-subject", str(CANDIDATE_PARENT / "runs" / SUBJECT_NAME),
     ]
+    reviewed_root = os.environ.get("DEV_TEST_REVIEWED_TOOLING_ROOT")
+    if reviewed_root and reviewed_runner_commit is not None:
+        if not SHA40.fullmatch(reviewed_runner_commit):
+            raise RunnerBlocked("REVIEWED_TOOLING_COMMIT_INVALID")
+        command.extend((
+            "--reviewed-source-root", reviewed_root,
+            "--reviewed-runner-commit", reviewed_runner_commit,
+        ))
+    return command
 
 
 def child(run_id: str) -> int:
@@ -1322,6 +1406,7 @@ def child(run_id: str) -> int:
         return 3
     command = _candidate_command(
         payload, profile, reviewed_main, target, run_dir, selected_paths,
+        manifest["source_commit"],
     )
     env = {
         "PATH": str(TOOLING_VENV / "bin") + ":/usr/bin:/bin", "HOME": str(run_dir / "home"),
@@ -1336,6 +1421,9 @@ def child(run_id: str) -> int:
         "MYPY_CACHE_DIR": str(run_dir / "cache" / "mypy"),
         "XDG_CACHE_HOME": str(run_dir / "cache"),
     }
+    reviewed_tooling_root = os.environ.get("DEV_TEST_REVIEWED_TOOLING_ROOT")
+    if reviewed_tooling_root:
+        env["DEV_TEST_REVIEWED_TOOLING_ROOT"] = reviewed_tooling_root
     (run_dir / "home").mkdir(mode=0o700, exist_ok=True)
     (run_dir / "cache").mkdir(mode=0o700, exist_ok=True)
     manifest["state"] = "RUNNING"

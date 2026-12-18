@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
+import stat
 import tarfile
 from pathlib import Path
 
@@ -81,6 +83,33 @@ def test_safe_archive_rejects_symlink(tmp_path: Path) -> None:
         runner._extract_safe(archive, manifest, tmp_path / "dest")
 
 
+def test_safe_archive_preserves_only_executable_bits(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX mode semantics required")
+    archive = tmp_path / "snapshot.tar"
+    data = b"#!/bin/sh\nprintf ok\\n\n"
+    path = "tool"
+    manifest = _manifest(path)
+    manifest["files"][0]["blob"] = runner._git_blob_sha(data)
+    with tarfile.open(archive, "w") as tar:
+        info = tarfile.TarInfo("payload/" + path)
+        info.size = len(data)
+        info.mode = 0o6755
+        tar.addfile(info, io.BytesIO(data))
+    manifest["package_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+
+    # Ownership finalization belongs to the root-only stage command; this
+    # unit isolates extraction mode/hash behavior under the test actor.
+    monkeypatch.setattr(runner, "_chown_tree", lambda *_args, **_kwargs: None)
+    destination = tmp_path / "dest"
+    runner._extract_safe(archive, manifest, destination)
+    extracted = destination / "payload" / path
+    assert extracted.read_bytes() == data
+    assert stat.S_IMODE(extracted.stat().st_mode) == 0o555
+
+
 def test_sandbox_properties_deny_network_and_production_paths(tmp_path: Path) -> None:
     props = runner._systemd_properties(tmp_path)
     assert "PrivateNetwork=yes" in props
@@ -99,6 +128,15 @@ def test_progress_control_requires_real_next_failure() -> None:
     )
     assert (state, failure) == ("CONTROL_PASS", "CANDIDATE_PRIOR_REVIEWED_TOOLING_EVIDENCE")
     assert reason == "PROVEN_PROGRESS_TO_NEXT_FAILURE"
+
+
+def test_progress_control_accepts_single_runner_pass_after_full_chain() -> None:
+    state, failure, reason = runner._classify_control(
+        "codex002-fix", 0,
+        "CANDIDATE_OFFLINE_END_TO_END=PASS\n",
+        prior_gate_proven=True,
+    )
+    assert (state, failure, reason) == ("PASS", None, "COMMAND_PASS")
 
 
 @pytest.mark.parametrize(
@@ -143,6 +181,10 @@ def test_candidate_commands_use_static_profile_contract() -> None:
                        "operations/infrastructure", "src", "tests", "config", "research/server"]
     assert "--directed-subject" in runner._candidate_command(
         Path("/run/payload"), "codex002-fix", "a" * 40,
+    )
+    command = runner._candidate_command(Path("/run/payload"), "codex002-fix", "a" * 40)
+    assert command[command.index("--directed-subject") + 1] == str(
+        runner.CANDIDATE_PARENT / "runs" / runner.SUBJECT_NAME
     )
     with pytest.raises(runner.RunnerBlocked, match="EMPTY_SCOPE_NOT_EXECUTABLE"):
         runner._candidate_command(
@@ -270,6 +312,28 @@ def test_recursive_ownership_refuses_symlink_targets(
         runner._chown_tree(tree)
     assert os.stat(outside).st_uid >= 0
     assert not any(str(outside) in repr(call) for call in calls)
+
+
+def test_fixture_copy_preserves_git_executable_mode_without_links(
+    tmp_path: Path,
+) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX mode semantics required")
+    source = tmp_path / "source"
+    destination = tmp_path / "destination"
+    source.mkdir()
+    destination.mkdir()
+    executable = source / "tool"
+    executable.write_text("#!/bin/sh\n", encoding="utf-8")
+    executable.chmod(0o755)
+    runner._copy_tree_without_venv(source, destination)
+    copied = destination / "tool"
+    assert copied.read_text(encoding="utf-8") == "#!/bin/sh\n"
+    assert stat.S_IMODE(copied.stat().st_mode) == 0o755
+    assert not copied.is_symlink()
+    copied.chmod(0o600)
+    runner._reconcile_fixture_modes(source, destination)
+    assert stat.S_IMODE(copied.stat().st_mode) == 0o755
 
 
 def test_unit_name_accepts_canonical_uppercase_run_id() -> None:
