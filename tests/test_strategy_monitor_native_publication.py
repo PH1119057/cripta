@@ -24,7 +24,7 @@ def publication_row(pid: int, index: int, time: datetime) -> tuple[object, ...]:
             "instrument_id": KEY.instrument_id, "frame_number": 7,
             "frame_index": index, "exchange_sequence": 10,
             "exec_id": f"exec-{index}", "event_at": NOW.isoformat(),
-            "accepted_at": NOW.isoformat(),
+            "accepted_at": (NOW + timedelta(microseconds=5)).isoformat(),
         }}, "WATERMARKS_ONLY",
     )
 
@@ -107,6 +107,16 @@ class NativePublicationTests(TestCase):
             load_native_delta(
                 Database(), KEY, publication_id=3, accepted_commits=frozenset({COMMIT}),
             )
+
+    def test_cursor_must_not_precede_event_commit(self) -> None:
+        db = Database()
+        before = publication(1, 0, NOW)
+        after = publication(2, 2, NOW + timedelta(seconds=1))
+        after = replace(after, mark=replace(
+            after.mark, accepted_at=NOW - timedelta(microseconds=1),
+        ))
+        with self.assertRaisesRegex(InputUnavailable, "UPPER_MARK"):
+            read_native_delta(db, KEY, before=before, after=after)
 
     def test_same_mark_is_not_new_event(self) -> None:
         db = Database()

@@ -246,7 +246,8 @@ def test_publish_reconcile_and_withdraw() -> None:
                 refs = canonical_json({"AAA": {
                     "instrument_id": instrument, "frame_number": 1, "frame_index": index,
                     "exchange_sequence": 10, "exec_id": prefix + f"-native-{index}",
-                    "event_at": event_at.isoformat(), "accepted_at": event_at.isoformat(),
+                    "event_at": event_at.isoformat(),
+                    "accepted_at": (event_at + timedelta(microseconds=5)).isoformat(),
                 }})
                 publication = admin.execute("""
                     INSERT INTO analytics.market_publications(

@@ -27,6 +27,13 @@ import psycopg
 import websocket
 
 from bybit_workbench.domain.models import Candle
+from bybit_workbench.market_data.demand_epoch import epoch_symbols
+from bybit_workbench.market_data.demand_history import (
+    commit_demand_pages,
+    demand_candle_key,
+    missing_pages,
+)
+from bybit_workbench.market_data.demand_union import CapturePlan, PhysicalDemand
 from bybit_workbench.market_data.market_publication import (
     publish_market_source_second,
 )
@@ -827,6 +834,7 @@ class _BookResubscribe:
 class _ClosedRepairWindow:
     key: MarketCandleKey
     required: int
+    demand: PhysicalDemand | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -907,9 +915,21 @@ def run_source_union(
     publish_seconds: bool,
     closed_only: bool = False,
     should_stop: Callable[[], bool] | None = None,
+    demand_plan: CapturePlan | None = None,
+    demand_reconfigure: Callable[[], bool] | None = None,
 ) -> None:
     """Exact stage-scoped source; all PG writes remain in one native process."""
     r11_original_enabled = r11_optional_original_frames_enabled()
+    if (demand_plan is None) != (demand_reconfigure is None):
+        raise SourceManifestInvalid("DB_DEMAND_REFRESH_CONTRACT_INVALID")
+    if demand_plan is not None and (
+        closed_only or r11_original_enabled or not publish_seconds
+        or demand_plan.blockers or union != demand_plan.upstream
+        or p90_symbols != epoch_symbols(demand_plan)
+        or not union.websocket_batches("LINEAR") or union.websocket_batches("SPOT")
+        or demand_reconfigure is None
+    ):
+        raise SourceManifestInvalid("DB_DEMAND_EPOCH_UNVERIFIED")
     r11_anchor_symbols = (
         () if closed_only else tuple(sorted({
             item.symbol for item in union.requirements
@@ -986,7 +1006,13 @@ def run_source_union(
     }, key=int))
     # Fail closed on an incomplete source/consumer horizon BEFORE opening
     # either public socket or creating an ACTIVE producer source epoch.
-    repair_windows = _closed_repair_windows(union, native_symbols=p90_symbols)
+    repair_windows = (
+        tuple(_ClosedRepairWindow(
+            demand_candle_key(need), max(1, need.history_units), need,
+        ) for need in demand_plan.physical if need.key.data_type_id == "closed_candle.v1")
+        if demand_plan is not None
+        else _closed_repair_windows(union, native_symbols=p90_symbols)
+    )
     # R04: a required SPOT/REST feed cannot silently use optional isolation.
     if not closed_only and any(
         item.required and (
@@ -1003,7 +1029,9 @@ def run_source_union(
     sock["LINEAR"], buffer["LINEAR"] = _connect_subscribe(
         product="LINEAR", union=union,
     )
-    r09_mirror = native._new_r09_postfill_mirror(p90_symbols)
+    r09_mirror = (
+        None if demand_plan is not None else native._new_r09_postfill_mirror(p90_symbols)
+    )
     if r09_mirror is not None:
         r09_mirror.start_epoch(datetime.now(UTC))
     session = native.uuid4().hex
@@ -1557,6 +1585,8 @@ def run_source_union(
     # queue.empty() values then appear true. The owner thread must retain
     # a separate causal inflight gate until that precise result is handled.
     repair_inflight = False
+    demand_changed = False
+    next_demand_scan = time.monotonic() + 10.0
     if publish_seconds and not closed_only:
         diagnostics = start_source_stall_diagnostics(
             root=native.STATE_ROOT, session=session, release=producer_release_commit,
@@ -1567,6 +1597,13 @@ def run_source_union(
         r09_broker_owner = native._start_r09_postfill_broker(r09_mirror)
         while not done.is_set() and not source_stopping():
             diagnostic_event(diagnostics, "stage", "WRITER", "LOOP_MAINTENANCE")
+            # Only the writer thread reads DB demand contracts. Network
+            # workers never execute SQL, and a new topology gets a new epoch.
+            if demand_reconfigure is not None and time.monotonic() >= next_demand_scan:
+                next_demand_scan = time.monotonic() + 10.0
+                if demand_reconfigure():
+                    demand_changed = True
+                    break
             # Retry a bounded topic-only snapshot request even when the
             # provider sends only deltas (which are intentionally ignored
             # until a fresh snapshot). Never wait for another decoder fault.
@@ -1863,16 +1900,29 @@ def run_source_union(
                     else:
                         diagnostic_event(diagnostics, "stage", "WRITER", "CLOSED_REPAIR_COMMIT")
                         try:
-                            commit_verified_closed_gap_pages(
-                                connection, key=task.window.key,
-                                native_symbols=p90_symbols,
-                                source_session_id=session,
-                                producer_release_commit=producer_release_commit,
-                                through=task.through,
-                                required=task.window.required,
-                                pages=task.pages, batches=batches,
-                                observed_at=datetime.now(UTC),
-                            )
+                            if task.window.demand is not None:
+                                complete = commit_demand_pages(
+                                    connection, task.window.demand,
+                                    source_session_id=session,
+                                    producer_release_commit=producer_release_commit,
+                                    through=task.through, pages=task.pages, batches=batches,
+                                    observed_at=datetime.now(UTC),
+                                )
+                                if not complete:
+                                    next_repair_scan_at = min(
+                                        next_repair_scan_at, time.monotonic() + 5.0,
+                                    )
+                            else:
+                                commit_verified_closed_gap_pages(
+                                    connection, key=task.window.key,
+                                    native_symbols=p90_symbols,
+                                    source_session_id=session,
+                                    producer_release_commit=producer_release_commit,
+                                    through=task.through,
+                                    required=task.window.required,
+                                    pages=task.pages, batches=batches,
+                                    observed_at=datetime.now(UTC),
+                                )
                         except (ClosedGapRepairUnavailable, RuntimeError) as exc:
                             # Not a false green history claim, and never a
                             # global trading/MarketSource shutdown for a
@@ -1905,11 +1955,13 @@ def run_source_union(
                 )
                 diagnostic_event(diagnostics, "stage", "WRITER", "CLOSED_REPAIR_PLAN")
                 try:
-                    pages = plan_missing_closed_pages(
-                        connection, key=window.key,
-                        native_symbols=p90_symbols,
-                        through=through, required=window.required,
-                        observed_at=current_utc,
+                    pages = (
+                        missing_pages(connection, window.demand, through)[:_REPAIR_PAGES_PER_WINDOW]
+                        if window.demand is not None
+                        else plan_missing_closed_pages(
+                            connection, key=window.key, native_symbols=p90_symbols,
+                            through=through, required=window.required, observed_at=current_utc,
+                        )
                     )
                     if len(pages) > _REPAIR_PAGES_PER_WINDOW:
                         raise ClosedGapRepairUnavailable(
@@ -1989,8 +2041,11 @@ def run_source_union(
             raise PublicSourceSecondUnavailable(
                 "PUBLIC_FEED_TRANSPORT_FAILED:" + ",".join(failures[:2])
             )
-        native._session_gap(connection, session, "OWNER_CONTROLLED_STOP")
-        native._status("STOPPED", session=session)
+        native._session_gap(
+            connection, session,
+            "DB_DEMAND_RECONFIGURATION" if demand_changed else "OWNER_CONTROLLED_STOP",
+        )
+        native._status("RECONNECTING" if demand_changed else "STOPPED", session=session)
     except Exception as exc:
         gap_reason = type(exc).__name__
         if failures and failures[0] in {

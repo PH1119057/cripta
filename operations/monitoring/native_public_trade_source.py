@@ -26,6 +26,8 @@ from uuid import uuid4
 import psycopg
 import websocket
 
+from bybit_workbench.market_data.demand_epoch import choose_epoch, epoch_symbols
+from bybit_workbench.market_data.demand_union import CapturePlan, load_inventory
 from bybit_workbench.market_data.native_public_trade_journal import (
     NativePublicTradeJournal,
     NativeTradeEvidence,
@@ -40,6 +42,7 @@ from bybit_workbench.market_data.shared_closed_candles import (
     MarketCandleKey,
     SharedClosedCandleStore,
 )
+from bybit_workbench.market_data.source_required_feed_manifest import SourceManifestInvalid
 from bybit_workbench.market_data.source_stall_diagnostics import (
     SourceStallDiagnostics,
     diagnostic_event,
@@ -84,6 +87,8 @@ _PUBLICATION_FLAG = os.environ.get("CRIPTA_SOURCE_PUBLICATION", "0")
 # enabling the union requires an exact operator-reviewed manifest on disk,
 # dedicated release preflight and one-producer identity verification.
 _UNION_CAPTURE_FLAG = os.environ.get("CRIPTA_SOURCE_UNION_CAPTURE", "0")
+# Candidate only until exact reviewed source and cutover gates are satisfied.
+_DB_DEMAND_FLAG = os.environ.get("CRIPTA_SOURCE_DB_DEMANDS", "0")
 # R11 BTC/ETH are MAYAK observational anchors only, never P90 signals.
 _R11_MAYAK_ANCHORS_FLAG = os.environ.get("CRIPTA_R11_MAYAK_ANCHORS", "0")
 # R09 continuity witness belongs to this one credential-free MarketSource.
@@ -338,10 +343,13 @@ def _status(state: str, *, session: str = "", reason: str = "") -> None:
         "closed_klines_enabled": (
             _source_feature_enabled(_KLINE_CAPTURE_FLAG)
             or _source_feature_enabled(_UNION_CAPTURE_FLAG)
+            or _source_feature_enabled(_DB_DEMAND_FLAG)
         ),
+        "db_demand_enabled": _source_feature_enabled(_DB_DEMAND_FLAG),
         "closed_gap_repair_mode": (
             "ASYNC_SOURCE_NETWORK_ONLY_ONE_PG_WRITER"
-            if _source_feature_enabled(_UNION_CAPTURE_FLAG)
+            if (_source_feature_enabled(_UNION_CAPTURE_FLAG)
+                or _source_feature_enabled(_DB_DEMAND_FLAG))
             else (
                 "ASYNC_LINEAR_CLOSED_ONLY_ONE_PG_WRITER"
                 if _source_feature_enabled(_KLINE_CAPTURE_FLAG)
@@ -701,10 +709,17 @@ def _stop(_signal: int, _frame: FrameType | None) -> None:
 def main() -> int:
     if not _SHA.fullmatch(RELEASE):
         raise NativeSourceInputUnverified("NATIVE_SOURCE_RELEASE_INVALID")
-    symbols = _checked_symbols(_ALLOWED_SYMBOLS)
+    capture_db = _source_feature_enabled(_DB_DEMAND_FLAG)
+    symbols = () if capture_db else _checked_symbols(_ALLOWED_SYMBOLS)
     capture_closed = _source_feature_enabled(_KLINE_CAPTURE_FLAG)
     capture_union = _source_feature_enabled(_UNION_CAPTURE_FLAG)
     reference_anchors = _source_feature_enabled(_R11_MAYAK_ANCHORS_FLAG)
+    if capture_db and (
+        capture_closed or capture_union or reference_anchors
+        or not _source_feature_enabled(_PUBLICATION_FLAG)
+        or _r09_postfill_broker_enabled()
+    ):
+        raise NativeSourceInputUnverified("DB_DEMAND_MODE_EXCLUSIVE")
     if reference_anchors and (
         not capture_union or capture_closed
         or not _source_feature_enabled(_PUBLICATION_FLAG)
@@ -764,14 +779,45 @@ def main() -> int:
     _status("STARTING")
     with psycopg.connect(DATABASE_DSN, connect_timeout=5) as connection:
         _acquire_exclusive_producer(connection)
-        if union is not None:
+        if union is not None or capture_db:
             # Commit every original provider frame/cursor and closed-bar repair
             # as its own explicit source transaction, even after PG reads.
             # Existing five-symbol publicTrade-only mode remains unchanged.
             _enable_source_union_autocommit(connection)
+        demand_plan: CapturePlan | None = None
+
+        def refresh_demand_plan() -> bool:
+            nonlocal demand_plan
+            try:
+                selected = choose_epoch(load_inventory(connection), demand_plan)
+            except (SourceManifestInvalid, psycopg.Error):
+                # Read failure never implies no obligations. Do not tear
+                # down an existing epoch or substitute an empty demand set.
+                return False
+            changed = selected.plan != demand_plan
+            demand_plan = selected.plan
+            return changed
+
         while not stopping:
             try:
-                if union is None:
+                if capture_db:
+                    refresh_demand_plan()
+                    if demand_plan is None or not demand_plan.physical:
+                        _status(
+                            "WAITING_DEMAND", reason="DB_DEMAND_INVENTORY_EMPTY_OR_UNPROVEN",
+                        )
+                        time.sleep(2.0)
+                        continue
+                    from operations.monitoring.public_market_source_union_capture import (
+                        run_source_union,
+                    )
+                    run_source_union(
+                        connection, p90_symbols=epoch_symbols(demand_plan),
+                        union=demand_plan.upstream, producer_release_commit=RELEASE,
+                        publish_seconds=True, should_stop=lambda: stopping,
+                        demand_plan=demand_plan, demand_reconfigure=refresh_demand_plan,
+                    )
+                elif union is None:
                     _run_stream(connection, symbols)
                 else:
                     from operations.monitoring.public_market_source_union_capture import (

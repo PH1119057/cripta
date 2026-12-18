@@ -109,6 +109,16 @@ def decode_publication(
     return NativePublication(pid, session, commit, at, committed_at, mark)
 
 
+def _matches_cursor(event: NativeMark, cursor: NativeMark) -> bool:
+    # _persist_frame writes ordered event then advances source cursor with a
+    # separate clock_timestamp(). The latter cannot precede the former.
+    return (
+        (event.position, event.sequence, event.exec_id, event.event_at)
+        == (cursor.position, cursor.sequence, cursor.exec_id, cursor.event_at)
+        and event.accepted_at <= cursor.accepted_at
+    )
+
+
 def read_native_delta(
     connection: Connection, key: ScopeKey, *, before: NativePublication,
     after: NativePublication, max_events: int = 512,
@@ -175,7 +185,7 @@ def read_native_delta(
             or exec_id in ids
         ):
             raise InputUnavailable("NATIVE_ORIGINAL_ORDER_INVALID")
-        if previous is None and mark != before.mark:
+        if previous is None and not _matches_cursor(mark, before.mark):
             raise InputUnavailable("NATIVE_LOWER_MARK_MISMATCH")
         trade = NativeTrade(
             mark, fingerprint({"source_id": key.source_id, "instrument_id": key.instrument_id,
@@ -186,7 +196,7 @@ def read_native_delta(
             out.append(trade)
         previous = mark
         ids.add(exec_id)
-    if previous != after.mark:
+    if previous is None or not _matches_cursor(previous, after.mark):
         raise InputUnavailable("NATIVE_UPPER_MARK_MISMATCH")
     return tuple(out)
 

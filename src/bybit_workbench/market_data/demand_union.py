@@ -88,6 +88,8 @@ def load_inventory(connection: DemandConnection) -> Inventory:
         raise SourceManifestInvalid("DEMAND_SNAPSHOT_REQUIRES_AUTOCOMMIT")
     with connection.transaction():
         connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        connection.execute("SET LOCAL statement_timeout='500ms'")
+        connection.execute("SET LOCAL lock_timeout='100ms'")
         rows = connection.execute("""
             SELECT owner_kind,owner_id,revision,source_id,instrument_id,data_type_id,grain,
                    symbol,product,history_units,freshness_seconds,causal_anchor,provenance

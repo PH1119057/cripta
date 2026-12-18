@@ -1,6 +1,7 @@
 from dataclasses import replace
 from unittest import TestCase
 
+from bybit_workbench.market_data.demand_epoch import choose_epoch, epoch_symbols
 from bybit_workbench.market_data.demand_union import (
     Demand,
     Inventory,
@@ -67,3 +68,39 @@ class CapturePlanTests(TestCase):
         self.assertEqual(reconcile_capture(
             (KEY,), plan, inventory_authoritative=False,
         ).retain, frozenset({KEY}))
+
+
+class DemandEpochTests(TestCase):
+    def test_new_symbol_and_shared_contract_without_legacy_manifest(self) -> None:
+        selection = choose_epoch(Inventory((FIRST, SECOND), ()), None)
+        assert selection.plan is not None
+        self.assertEqual(epoch_symbols(selection.plan), ("BTCUSDT",))
+        self.assertEqual(len(selection.plan.upstream.websocket_topics), 1)
+        self.assertEqual(selection.plan.physical[0].history_units, 300)
+
+    def test_missing_manifest_prevents_cold_start_and_removal(self) -> None:
+        complete = choose_epoch(Inventory((FIRST,), ()), None)
+        blocked = Inventory((), (("POSITION", "missing"),))
+        self.assertIsNone(choose_epoch(blocked, None).plan)
+        self.assertEqual(choose_epoch(blocked, complete.plan).plan, complete.plan)
+        removed = choose_epoch(Inventory((), ()), complete.plan)
+        assert removed.plan is not None
+        self.assertEqual(removed.plan.physical, ())
+
+    def test_supported_addition_does_not_remove_unknown_position_feed(self) -> None:
+        old = choose_epoch(Inventory((FIRST,), ()), None)
+        new = replace(SECOND, key=replace(KEY, grain="15m"))
+        result = choose_epoch(Inventory((new,), (("POSITION", "missing"),)), old.plan)
+        assert result.plan is not None
+        self.assertEqual({p.key.grain for p in result.plan.physical}, {"5m", "15m"})
+        self.assertEqual(result.blockers, (("POSITION", "missing"),))
+
+    def test_unsupported_capture_cannot_claim_original_spot_tape(self) -> None:
+        unsupported = replace(
+            SECOND, product="SPOT",
+            key=replace(KEY, instrument_id=bybit_instrument_id("spot", "BTCUSDT")),
+        )
+        old = choose_epoch(Inventory((FIRST,), ()), None)
+        result = choose_epoch(Inventory((unsupported,), ()), old.plan)
+        self.assertEqual(result.plan, old.plan)
+        self.assertEqual(result.blockers, (("STRATEGY", "b"),))

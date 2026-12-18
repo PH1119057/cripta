@@ -129,7 +129,29 @@ def repair_demand_history(
     through = settled_close(clock(), key.timeframe)
     pages = missing_pages(connection, need, through)[:max_pages]
     batches = tuple(fetch_page(key, page, received_at=clock()) for page in pages)
+    return commit_demand_pages(
+        connection, need, source_session_id=source_session_id,
+        producer_release_commit=producer_release_commit, through=through,
+        pages=pages, batches=batches, observed_at=clock(),
+    )
+
+
+def commit_demand_pages(
+    connection: Any, need: PhysicalDemand, *, source_session_id: str,
+    producer_release_commit: str, through: datetime,
+    pages: tuple[ClosedGapPage, ...], batches: tuple[tuple[Candle, ...], ...],
+    observed_at: datetime,
+) -> bool:
+    """Commit bounded network-worker receipts on the single producer thread."""
+    key = demand_candle_key(need)
+    if (
+        observed_at.utcoffset() != timedelta(0) or through > observed_at
+        or len(pages) != len(batches) or len(pages) > 20
+    ):
+        raise ClosedGapRepairUnavailable("DEMAND_REPAIR_PAGE_BUDGET_INVALID")
     for page, batch in zip(pages, batches, strict=True):
+        if not 1 <= page.count <= _PAGE_SIZE:
+            raise ClosedGapRepairUnavailable("DEMAND_REPAIR_PAGE_SIZE_INVALID")
         verified = verify_closed_window(key, batch, minimum=page.count,
                                         through=page.last_closed_at)
         if len(verified) != page.count or verified[0].closed_at != page.first_closed_at:
@@ -137,9 +159,16 @@ def repair_demand_history(
     store = SharedClosedCandleStore(connection, key)
     with connection.transaction():
         _require_owner(connection, key, source_session_id, producer_release_commit)
+        # Only pages from the current explicit warmup window are authorized.
+        missing = missing_pages(connection, need, through)
+        expected = set(missing)
+        # A WS close may have filled part of a requested page meanwhile. In
+        # that case replan instead of accepting a stale page manifest.
+        if any(page not in expected for page in pages):
+            raise ClosedGapRepairUnavailable("DEMAND_REPAIR_WINDOW_CHANGED")
         for batch in batches:
             store.ingest(batch, producer_release_commit=producer_release_commit,
-                         transport="BYBIT_REST_KLINE", observed_at=clock())
+                         transport="BYBIT_REST_KLINE", observed_at=observed_at)
         if missing_pages(connection, need, through):
             return False
         store.history(through=through, required=max(1, need.history_units))
