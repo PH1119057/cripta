@@ -149,6 +149,7 @@ class ClosedFrameReader:
                 )
             ):
                 raise InputUnavailable("CLOSED_FRAME_SOURCE_PUBLICATION_STALE")
+            row: tuple[object, ...] | None
             if previous is None:
                 row = latest
             else:
@@ -176,8 +177,9 @@ class ClosedFrameReader:
             if event_at > as_of or as_of > published:
                 raise InputUnavailable("CLOSED_FRAME_PUBLICATION_TIME_INVALID")
             replay = previous is not None and publication_id == previous.publication_id
-            predecessor = previous.previous_publication_id if replay else (
-                previous.publication_id if previous else None
+            predecessor = (
+                None if previous is None else
+                previous.previous_publication_id if replay else previous.publication_id
             )
             if (
                 previous and not replay
