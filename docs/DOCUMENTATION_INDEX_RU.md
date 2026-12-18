@@ -1,8 +1,10 @@
 # CRIPTA — активный комплект документации
 
-**Версия:** 3.88
-**Дата:** 2026-12-15
+**Версия:** 3.89
+**Дата:** 2026-12-18
 **Статус:** канонический индекс документации
+
+**OWNER DECISION 2026-12-18 — new target interaction route (SM-01–SM-07):** ARCH §62 owns the five-component PostgreSQL-only physical architecture; TC owns trading policies/immutable plan and financial gates; OBS owns market integrity, not mandatory legacy processes; GLOSSARY defines target terms; DEV owns release/transition/actor gates; MAP separates actual from target. Existing topology-specific clauses apply to installed legacy runtime/rollback until actual cutover; no old direct IPC/status-file dependency in target. No change to 11-file Project Source set, root paths, base pre-read or existing route matrix.
 
 # 1. Цель
 

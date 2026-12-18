@@ -1,8 +1,15 @@
 # CRIPTA — канонический словарь
 
-**Версия:** 3.23
-**Дата:** 2026-12-15
+**Версия:** 3.24
+**Дата:** 2026-12-18
 **Статус:** обязательный канонический терминологический контракт
+
+**Термины нового target contour (OWNER DECISION 2026-12-18, ARCH §62):**
+
+- **Strategy Monitor** — независимый вычислительный runtime активных immutable StrategyCard/EntryPlan, публикующий требования данных, EntryCandidateFact и scoped состояния через PostgreSQL; не UI projection, не admission или Execution.
+- **EntryCandidateFact** — причинный факт точки входа exact активной Strategy и плана, с оригинальной identity рынка, validity и deterministic durable identity. Не Strategy Candidate (черновик карточки), не StrategySignal и не order.
+- **INPUT_OK / OUTPUT_OK** — независимые scope-specific признаки доказанной готовности inputs и завершённого/корректного output path; отсутствие сигнала не означает ошибку. Не финансовый допуск.
+- **PostgreSQL-only target contour** — пять владельцев ARCH §62, взаимодействие через DB facts, demands, requests и state contracts; никаких обязательных legacy process links. Legacy names ниже сохраняются для текущего runtime/migration/rollback, не как обязательные target roles.
 
 Если термин владельца отсутствует здесь или допускает несколько трактовок,
 исполнитель обязан уточнить смысл до разработки, исследования или расчёта.

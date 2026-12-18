@@ -1,7 +1,9 @@
 # CRIPTA — development / release / PostgreSQL rules
 
-**Версия:** 2.43 · 2026-12-16
+**Версия:** 2.44 · 2026-12-18
 **Статус:** routed canonical process contract
+
+**OWNER DECISION 2026-12-18 — scope/priority change (SM-01–SM-07, #865):** целевой interaction contract ARCH §62. Новая CORE задача сменила прежний приоритет дальнейшей архитектурной модернизации; §50.7.2–4 / CODEX-002 evidence сохраняются, но прежний граф 28 lanes/legacy roles не является целевой архитектурой. Не дублировать или отменять claimed job, не присваивать WIP #1256; unknown production mutation outcome reconciled before зависимый deploy. Для нового состава компонентов применять permanent generic release/registry rail с точными DB semantic contracts и actor/ACL/rollback; обязательный robot acceptance §50.7.4, financial gates, §52.8–52.11 и single-writer остаются. Canon update -> isolated implementation/testing -> reviewed release -> actual cutover, затем retire legacy services после доказательства capability coverage. Отключение старых AppServer/Gateway/Supervisor не распространяется на PostgreSQL/OS/release/backup infrastructure. No legacy adapter as target requirement.
 
 Читать перед patch, source mutation, Git, PostgreSQL migration, packaging,
 release, deploy, service restart, rollback и production forensic.
