@@ -197,13 +197,15 @@
           "required": true,
           "values": [
             "current_identity",
-            "runtime_grants"
+            "runtime_grants",
+            "active_strategy_monitor_cards"
           ]
         }
       },
       "allowed_roots_services_schemas_repositories": [
         "component_registry",
-        "runtime"
+        "runtime",
+        "strategy_entry"
       ],
       "command_side_effect_class": "READ_ONLY",
       "project_authorization_class": "POSTGRES_RUNTIME_FORENSIC",

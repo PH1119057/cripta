@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from market_source_historical_fixture import historical_bytes
 
 from operations.infrastructure.market_source_stall_successor_865 import (
     normalize_historical_blob,
@@ -114,7 +115,7 @@ def test_exact_four_producer_overlay_hashes_and_dependency_lock() -> None:
     }
     for relative, (old_sha, new_sha) in source._OVERLAYS.items():
         assert old_sha != new_sha
-        data = normalize_historical_blob(relative, (ROOT / relative).read_bytes())
+        data = normalize_historical_blob(relative, historical_bytes(relative))
         if relative == source._ADAPTER:
             # v2 remains pinned to b6fdfcfa. The sole reviewed subsequent
             # #865 clock fix must reverse to the exact original v2 bytes.

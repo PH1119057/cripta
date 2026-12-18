@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from market_source_historical_fixture import historical_bytes
 
 from operations.infrastructure.market_source_stall_successor_865 import (
     normalize_historical_blob,
@@ -33,7 +34,7 @@ def _old_unit() -> bytes:
 
 
 def test_recovery_pins_only_the_exact_clock_delta_and_existing_component_unit() -> None:
-    adapter = normalize_historical_blob(recovery._ADAPTER, (ROOT / recovery._ADAPTER).read_bytes())
+    adapter = normalize_historical_blob(recovery._ADAPTER, historical_bytes(recovery._ADAPTER))
     old = adapter.replace(b"observed_at=current,", b"observed_at=current_second,", 1)
     recovery._clock_delta(old, adapter)
     assert recovery._hash(old) == v2.NEW_ADAPTER_SHA

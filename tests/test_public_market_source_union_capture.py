@@ -10,11 +10,12 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import websocket
 
+from bybit_workbench.market_data.demand_union import Demand, Inventory, PhysicalKey
 from bybit_workbench.market_data.public_market_rest_source import (
     PublicMarketRestInvalid,
 )
@@ -894,3 +895,56 @@ def test_required_linear_reconnect_never_whitelists_unknown_or_mixed_errors() ->
         assert not _recoverable_required_linear_transport_gap(
             PublicSourceSecondUnavailable(bad)
         )
+
+
+
+def test_db_demand_owner_reuses_lock_and_changes_epoch_without_static_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = MagicMock()
+    connection.__enter__.return_value = connection
+    monkeypatch.setattr(native.psycopg, "connect", lambda *_a, **_kw: connection)
+    lock = Mock()
+    monkeypatch.setattr(native, "_acquire_exclusive_producer", lock)
+    monkeypatch.setattr(native, "_enable_source_union_autocommit", Mock())
+    monkeypatch.setattr(native, "_status", Mock())
+    monkeypatch.setattr(native.signal, "signal", Mock())
+    monkeypatch.setattr(native.os, "umask", Mock())
+    monkeypatch.setattr(native, "RELEASE", "a" * 40)
+    monkeypatch.setattr(native, "stopping", False)
+    monkeypatch.setattr(native, "_DB_DEMAND_FLAG", "1")
+    monkeypatch.setattr(native, "_KLINE_CAPTURE_FLAG", "0")
+    monkeypatch.setattr(native, "_UNION_CAPTURE_FLAG", "0")
+    monkeypatch.setattr(native, "_PUBLICATION_FLAG", "1")
+    monkeypatch.setattr(native, "_R11_MAYAK_ANCHORS_FLAG", "0")
+    monkeypatch.setattr(native, "_R09_POSTFILL_BROKER_FLAG", "DISABLED")
+    monkeypatch.setattr(native, "_UNION_MANIFEST_FILE", "/not/a/manifest")
+
+    def demand(symbol: str) -> Demand:
+        return Demand(
+            "STRATEGY", symbol, "1", PhysicalKey(
+                BYBIT_PUBLIC_MARKET_SOURCE_ID, bybit_instrument_id("linear", symbol),
+                "public_trade.v1", "event",
+            ), symbol, "LINEAR", 0, 15, "native_event", "original",
+        )
+
+    first, second = Inventory((demand("BTCUSDT"),), ()), Inventory((demand("ETHUSDT"),), ())
+    snapshots = iter((first, second, second))
+    monkeypatch.setattr(native, "load_inventory", lambda _: next(snapshots))
+    received: list[tuple[str, ...]] = []
+
+    def capture(_connection: object, **kwargs: object) -> None:
+        symbols = kwargs["p90_symbols"]
+        assert isinstance(symbols, tuple)
+        received.append(symbols)
+        refresh = kwargs["demand_reconfigure"]
+        assert callable(refresh)
+        if len(received) == 1:
+            assert refresh()
+        else:
+            native.stopping = True
+
+    monkeypatch.setattr(source, "run_source_union", capture)
+    assert native.main() == 0
+    assert received == [("BTCUSDT",), ("ETHUSDT",)]
+    lock.assert_called_once_with(connection)

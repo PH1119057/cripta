@@ -1,13 +1,9 @@
 """Exact successor proof: no moving old seals, no partial closure."""
-import os
-import subprocess
-from pathlib import Path
 
 import pytest
+from market_source_historical_fixture import historical_bytes
 
 from operations.infrastructure import market_source_stall_successor_865 as successor
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_exact_diagnostic_delta_and_reverse_old_blobs():
@@ -15,15 +11,7 @@ def test_exact_diagnostic_delta_and_reverse_old_blobs():
     assert len(reviewed["runtime_delta"]) == 4
     assert len(reviewed["inherited_git_delta"]) == 12
     for path, row in reviewed["runtime_delta"].items():
-        data = (ROOT / path).read_bytes()
-        if os.name == "nt":
-            # Git for Windows may materialize CRLF. Verify the actual commit
-            # blob, and accept only the exact Git checkout representation.
-            canonical = subprocess.check_output(
-                ["git", "-C", str(ROOT), "show", "HEAD:" + path], timeout=10,
-            )
-            assert data in (canonical, canonical.replace(b"\n", b"\r\n"))
-            data = canonical
+        data = historical_bytes(path)
         assert successor.blob(data) == row["new_blob"]
         if row["old_blob"] is None:
             with pytest.raises(RuntimeError, match="ADDED_PATH_HAS_NO_HISTORICAL_BYTES"):

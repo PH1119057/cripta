@@ -51,6 +51,36 @@ SELECT current_user AS db_current_user,
            ELSE false
        END AS deployment_generation_select;
 """,
+        "active_strategy_monitor_cards": """
+WITH active AS (
+    SELECT a.activation_id, a.strategy_id, a.strategy_version,
+           a.strategy_config_fingerprint, a.enabled_at,
+           c.card_json->'symbols' AS symbols,
+           c.card_json->'direction_policy' AS direction_policy,
+           c.card_json->'entry_policy' AS entry_policy,
+           c.approved_at, e.activation_event_id
+    FROM strategy_entry.strategy_activations a
+    LEFT JOIN strategy_entry.strategy_cards c
+      ON (c.strategy_id, c.strategy_version, c.strategy_config_fingerprint) =
+         (a.strategy_id, a.strategy_version, a.strategy_config_fingerprint)
+    LEFT JOIN LATERAL (
+        SELECT x.activation_event_id, x.enabled
+        FROM strategy_entry.strategy_activation_events x
+        WHERE x.activation_id = a.activation_id
+        ORDER BY x.activation_event_id DESC LIMIT 1
+    ) e ON e.enabled
+    WHERE a.enabled
+), bounded AS (
+    SELECT * FROM active ORDER BY activation_id LIMIT 100
+)
+SELECT current_user AS db_current_user,
+       current_setting('transaction_read_only') AS transaction_read_only,
+       totals.active_count, totals.active_count > 100 AS truncated,
+       b.*
+FROM (SELECT count(*) AS active_count FROM active) totals
+LEFT JOIN bounded b ON true
+ORDER BY b.activation_id;
+""",
     },
     "admin": {
         "current_identity": """

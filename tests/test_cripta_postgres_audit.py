@@ -27,6 +27,7 @@ def test_runtime_and_admin_routes_are_actor_specific() -> None:
     assert set(MODULE.QUERIES["runtime"]) == {
         "current_identity",
         "runtime_grants",
+        "active_strategy_monitor_cards",
     }
     assert set(MODULE.QUERIES["admin"]) == {
         "component_registry_state",
@@ -219,3 +220,15 @@ def test_entry_registry_reader_state_is_fixed_metadata_only() -> None:
     assert "has_table_privilege" in sql
     for forbidden in ("ALTER ROLE", "CREATE ROLE", "GRANT ", "REVOKE ", "SET ROLE"):
         assert forbidden not in sql.upper()
+
+
+def test_active_strategy_monitor_card_inventory_is_bounded_read_only() -> None:
+    sql = MODULE.build_command("runtime", "active_strategy_monitor_cards")[-1]
+    assert "BEGIN TRANSACTION READ ONLY" in sql
+    assert "LIMIT 100" in sql
+    assert "active_count > 100 AS truncated" in sql
+    assert "WHERE a.enabled" in sql
+    assert "c.card_json->'entry_policy'" in sql
+    assert "capital_policy" not in sql
+    assert "credential" not in sql
+    assert "active_strategy_monitor_cards" not in MODULE.QUERIES["admin"]
